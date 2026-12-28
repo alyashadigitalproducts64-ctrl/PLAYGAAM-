@@ -12,6 +12,7 @@ module.exports = {
       restart_delay: 5000,
       env: {
         NODE_ENV: 'production',
+        HOST: '0.0.0.0',
         PORT: '3000',
         DATA_DIR: '/var/lib/ramyam-playloop',
       },

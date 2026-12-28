@@ -9,7 +9,12 @@ import { ConfigStore } from './server/configStore.ts';
 import { DEPLOYMENT_FILES } from './server/deploymentTemplates.ts';
 import { deriveGameLabel, validateGameUrlStrict } from './server/urlSecurity.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+const parsedPort = Number(process.env.PORT);
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : 3000;
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
 const ACCESS_TOKEN = process.env.PLAYLOOP_ACCESS_TOKEN?.trim() || '';
 
 const urlBodySchema = z.object({
@@ -413,8 +418,10 @@ async function bootstrap() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ramyam PlayLoop listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(
+      `Ramyam PlayLoop listening on http://${HOST}:${PORT} (mode=${isProd ? 'production' : 'development'}, dataDir=${store.dataDir}, auth=${ACCESS_TOKEN ? 'enabled' : 'disabled'})`
+    );
     void engine.startOnBoot();
   });
 

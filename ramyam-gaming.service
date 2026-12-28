@@ -8,6 +8,7 @@ Type=simple
 User=www-data
 WorkingDirectory=/opt/ramyam-playloop
 Environment=NODE_ENV=production
+Environment=HOST=0.0.0.0
 Environment=PORT=3000
 Environment=DATA_DIR=/var/lib/ramyam-playloop
 ExecStart=/usr/bin/node /opt/ramyam-playloop/server.ts

@@ -22,6 +22,7 @@ COPY . .
 RUN npm run build
 
 ENV NODE_ENV=production
+ENV HOST=0.0.0.0
 ENV PORT=3000
 ENV DATA_DIR=/app/data
 
@@ -31,7 +32,7 @@ VOLUME ["/app/data"]
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \\
-  CMD node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "const port=process.env.PORT||3000;fetch('http://127.0.0.1:'+port+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["npm", "start"]
 `,
@@ -41,7 +42,7 @@ CMD ["npm", "start"]
     filename: 'docker-compose.yml',
     title: 'Docker Compose (24/7 Restart + Zombie Reaping)',
     description:
-      'Uses init: true to reap child Chromium processes, limits memory to 2GB, mounts persistent ./data:/app/data so your saved Game URL never resets, and restarts automatically.',
+      'Uses init: true to reap child Chromium processes, limits memory to 3GB, mounts persistent ./data:/app/data so your saved Game URL never resets, and restarts automatically.',
     content: `services:
   playloop:
     build: .
@@ -51,18 +52,19 @@ CMD ["npm", "start"]
     shm_size: "1gb"
     mem_limit: "3g"
     ports:
-      - "3000:3000"
+      - "\${PORT:-3000}:\${PORT:-3000}"
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - HOST=0.0.0.0
+      - PORT=\${PORT:-3000}
       - DATA_DIR=/app/data
       - PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-      # Set a strong random token if exposing publicly:
-      # - PLAYLOOP_ACCESS_TOKEN=replace-with-secret-token
+      # Optional security secret when exposing publicly (generate with: openssl rand -hex 32)
+      # - PLAYLOOP_ACCESS_TOKEN=\${PLAYLOOP_ACCESS_TOKEN}
     volumes:
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "const port=process.env.PORT||3000;fetch('http://127.0.0.1:'+port+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -89,6 +91,7 @@ CMD ["npm", "start"]
       restart_delay: 5000,
       env: {
         NODE_ENV: 'production',
+        HOST: '0.0.0.0',
         PORT: '3000',
         DATA_DIR: '/var/lib/ramyam-playloop',
       },
@@ -113,6 +116,7 @@ Type=simple
 User=www-data
 WorkingDirectory=/opt/ramyam-playloop
 Environment=NODE_ENV=production
+Environment=HOST=0.0.0.0
 Environment=PORT=3000
 Environment=DATA_DIR=/var/lib/ramyam-playloop
 ExecStart=/usr/bin/node /opt/ramyam-playloop/server.ts

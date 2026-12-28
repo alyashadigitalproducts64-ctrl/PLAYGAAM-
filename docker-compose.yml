@@ -7,18 +7,19 @@ services:
     shm_size: "1gb"
     mem_limit: "3g"
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - HOST=0.0.0.0
+      - PORT=${PORT:-3000}
       - DATA_DIR=/app/data
       - PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-      # Set a strong random token if exposing publicly:
-      # - PLAYLOOP_ACCESS_TOKEN=replace-with-secret-token
+      # Optional security secret when exposing publicly (generate with: openssl rand -hex 32)
+      # - PLAYLOOP_ACCESS_TOKEN=${PLAYLOOP_ACCESS_TOKEN}
     volumes:
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "const port=process.env.PORT||3000;fetch('http://127.0.0.1:'+port+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
