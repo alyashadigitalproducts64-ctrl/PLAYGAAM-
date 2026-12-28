@@ -1,0 +1,6 @@
+{
+  "name": "Ramyam PlayLoop",
+  "description": "Self-hosted 24/7 automated web gaming platform with persistent local config.json storage, background scheduling, and Playwright browser automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

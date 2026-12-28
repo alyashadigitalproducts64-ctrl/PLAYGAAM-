@@ -1,0 +1,25 @@
+services:
+  playloop:
+    build: .
+    container_name: ramyam-playloop
+    init: true
+    restart: unless-stopped
+    shm_size: "1gb"
+    mem_limit: "3g"
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATA_DIR=/app/data
+      - PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+      # Set a strong random token if exposing publicly:
+      # - PLAYLOOP_ACCESS_TOKEN=replace-with-secret-token
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
