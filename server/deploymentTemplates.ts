@@ -42,7 +42,7 @@ CMD ["npm", "start"]
     filename: 'docker-compose.yml',
     title: 'Docker Compose (24/7 Restart + Zombie Reaping)',
     description:
-      'Uses init: true to reap child Chromium processes, limits memory to 3GB, mounts persistent ./data:/app/data so your saved Game URL never resets, and restarts automatically.',
+      'Uses init: true to reap child Chromium processes, limits memory to 3GB, mounts persistent ./data:/app/data so your saved games never reset, and restarts automatically.',
     content: `services:
   playloop:
     build: .

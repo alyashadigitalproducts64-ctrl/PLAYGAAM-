@@ -10,6 +10,18 @@ export type EngineMode = 'playwright' | 'monitor-only';
 
 export type CyclePhase = 'none' | 'playing' | 'idle' | 'paused';
 
+export type GameAdapterId = 'playgama' | 'html5-canvas' | 'generic-web';
+
+export type GameStatus =
+  | 'idle'
+  | 'queued'
+  | 'playing'
+  | 'cooldown'
+  | 'paused'
+  | 'disabled'
+  | 'error'
+  | 'incompatible';
+
 export type RuntimeState =
   | 'idle'
   | 'idle-cycle'
@@ -47,8 +59,34 @@ export interface AutomationSettings {
   schedule: ActiveSchedule;
 }
 
+export interface GameEntry {
+  id: string;
+  name: string;
+  url: string;
+  platform: string;
+  adapter: GameAdapterId;
+  enabled: boolean;
+  strategyOverride: AutomationStrategy | null;
+  status: GameStatus;
+  lastPlayedAt: string | null;
+  lastError: string | null;
+  totalSessions: number;
+  completedSessions: number;
+  totalPlayMs: number;
+  totalActionsSent: number;
+  canvasChanges: number;
+  gameplayVerified: boolean;
+  startButtonClicked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface GameConfig {
   version: number;
+  games: GameEntry[];
+  activeGameId: string | null;
+  lastPlayedGameId: string | null;
+  /** Legacy mirrored fields kept in sync with the active/primary game for backward compatibility. */
   gameUrl: string | null;
   gameLabel: string;
   platform: string;
@@ -70,12 +108,16 @@ export interface LogEntry {
 
 export interface SessionRecord {
   id: string;
+  gameId: string | null;
+  gameName: string;
   gameUrl: string;
   platform: string;
+  adapter: GameAdapterId;
   mode: EngineMode;
   cycleNumber: number;
   startedAt: string;
   endedAt: string | null;
+  durationMs: number;
   status: 'active' | 'completed' | 'failed' | 'stopped';
   actionsSent: number;
   checksCompleted: number;
@@ -112,6 +154,16 @@ export interface RuntimeStatus {
   serverStartedAt: string;
   sessionStartedAt: string | null;
   currentSessionId: string | null;
+  activeGameId: string | null;
+  activeGameName: string | null;
+  activeGameUrl: string | null;
+  activeGameAdapter: GameAdapterId | null;
+  nextGameId: string | null;
+  nextGameName: string | null;
+  totalGames: number;
+  enabledGames: number;
+  totalCompletedSessions: number;
+  totalGameplayHours: number;
   cyclePhase: CyclePhase;
   cycleNumber: number;
   phaseStartedAt: string | null;
@@ -126,6 +178,7 @@ export interface RuntimeStatus {
   consecutiveErrors: number;
   maxConsecutiveRetries: number;
   lastError: string | null;
+  compatibilityIssue: string | null;
   lastActionAt: string | null;
   lastActionLabel: string | null;
   nextCycleAt: string | null;

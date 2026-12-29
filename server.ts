@@ -17,10 +17,31 @@ const PORT =
 const HOST = process.env.HOST?.trim() || '0.0.0.0';
 const ACCESS_TOKEN = process.env.PLAYLOOP_ACCESS_TOKEN?.trim() || '';
 
+const strategyEnum = z.enum(['casual-arcade', 'action-wasd', 'pointer-sweep', 'idle-keepalive']);
+
 const urlBodySchema = z.object({
   url: z.string().min(1).max(2048),
   label: z.string().max(120).optional(),
   autoEnable: z.boolean().optional(),
+});
+
+const createGameSchema = z.object({
+  url: z.string().min(1).max(2048),
+  name: z.string().max(120).optional(),
+  enabled: z.boolean().optional(),
+  strategyOverride: strategyEnum.nullable().optional(),
+  autoStart: z.boolean().optional(),
+});
+
+const updateGameSchema = z.object({
+  url: z.string().min(1).max(2048).optional(),
+  name: z.string().max(120).optional(),
+  enabled: z.boolean().optional(),
+  strategyOverride: strategyEnum.nullable().optional(),
+});
+
+const toggleGameSchema = z.object({
+  enabled: z.boolean(),
 });
 
 const automationToggleSchema = z.object({
@@ -28,9 +49,7 @@ const automationToggleSchema = z.object({
 });
 
 const settingsSchema = z.object({
-  strategy: z
-    .enum(['casual-arcade', 'action-wasd', 'pointer-sweep', 'idle-keepalive'])
-    .optional(),
+  strategy: strategyEnum.optional(),
   cycleEnabled: z.boolean().optional(),
   playDurationMinutes: z.number().int().min(1).max(240).optional(),
   idleDurationMinutes: z.number().int().min(1).max(240).optional(),
@@ -84,28 +103,37 @@ async function bootstrap() {
     store.appendLog({
       level: 'warn',
       source: 'config',
-      message: 'Primary config.json was unreadable; automatically restored saved state from config.backup.json.',
+      message:
+        'Primary config.json was unreadable; automatically restored saved games from config.backup.json.',
     });
-  } else if (initInfo.existedOnDisk) {
-    const existing = store.getConfig();
+  } else if (initInfo.migratedFromSingle) {
+    const games = store.getGames();
     store.appendLog({
       level: 'info',
       source: 'config',
-      message: existing.gameUrl
-        ? `Loaded persisted config.json with saved game: ${existing.gameUrl}`
-        : 'Loaded persisted config.json (no game URL configured yet).',
+      message: `Migrated legacy single-game config.json to v3 multi-game format (${games.length} game(s) preserved).`,
+    });
+  } else if (initInfo.existedOnDisk) {
+    const games = store.getGames();
+    store.appendLog({
+      level: 'info',
+      source: 'config',
+      message:
+        games.length > 0
+          ? `Loaded persisted config.json with ${games.length} saved game(s).`
+          : 'Loaded persisted config.json (no games configured yet).',
     });
   } else {
     store.appendLog({
       level: 'info',
       source: 'config',
-      message: `Initialized persistent config.json at ${store.configPath}`,
+      message: `Initialized persistent multi-game config.json at ${store.configPath}`,
     });
   }
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '128kb' }));
 
   const buildStatusPayload = () => ({
     config: store.getConfig(),
@@ -123,10 +151,15 @@ async function bootstrap() {
       engineMode: runtime.engineMode,
       cyclePhase: runtime.cyclePhase,
       cycleNumber: runtime.cycleNumber,
-      hasSavedGame: Boolean(config.gameUrl),
+      totalGames: runtime.totalGames,
+      enabledGames: runtime.enabledGames,
+      activeGameId: runtime.activeGameId,
+      activeGameName: runtime.activeGameName,
+      hasSavedGame: config.games.length > 0,
       automationEnabled: config.automationEnabled,
       paused: config.paused,
       browserAvailable: runtime.browser.available,
+      browserConnected: runtime.browserConnected,
       browserPid: runtime.browserPid,
       memoryRssMb: runtime.memoryRssMb,
       serverStartedAt: runtime.serverStartedAt,
@@ -150,6 +183,217 @@ async function bootstrap() {
     res.send(JSON.stringify(store.getConfig(), null, 2) + '\n');
   });
 
+  // --- Multi-Game Management API ---
+  app.get('/api/games', requireAccessToken, (_req, res) => {
+    const status = buildStatusPayload();
+    res.json({
+      games: status.config.games,
+      stats: store.getAggregateGameStats(),
+      activeGameId: status.runtime.activeGameId,
+      nextGameId: status.runtime.nextGameId,
+    });
+  });
+
+  app.post('/api/games', requireAccessToken, async (req, res) => {
+    const parsed = createGameSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide a valid game URL and settings.' });
+      return;
+    }
+
+    const validation = await validateGameUrlStrict(parsed.data.url);
+    if (!validation.valid || !validation.normalizedUrl) {
+      res.status(400).json({ error: validation.error || 'Invalid game URL.' });
+      return;
+    }
+
+    try {
+      const added = await store.addGame({
+        url: validation.normalizedUrl,
+        name:
+          parsed.data.name && parsed.data.name.trim().length > 0
+            ? parsed.data.name.trim()
+            : deriveGameLabel(validation.normalizedUrl),
+        platform: validation.platform || 'Web Game',
+        enabled: parsed.data.enabled ?? true,
+        strategyOverride: parsed.data.strategyOverride ?? null,
+      });
+
+      if (parsed.data.autoStart && added.enabled) {
+        await store.setAutomationEnabled(true);
+        await store.setPaused(false);
+      }
+
+      const entry = store.appendLog({
+        level: 'info',
+        source: 'config',
+        message: `Added game "${added.name}" (${added.platform}) to config.json: ${added.url}`,
+      });
+      engine.emit('log', entry);
+
+      await engine.syncWithConfig(`Added game "${added.name}"`);
+      res.status(201).json({
+        game: added,
+        ...buildStatusPayload(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('DUPLICATE_URL:')) {
+        const dupName = msg.slice('DUPLICATE_URL:'.length);
+        res.status(409).json({
+          error: `This URL is already saved under "${dupName}". Duplicates are not permitted.`,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to save game.' });
+    }
+  });
+
+  app.put('/api/games/:id', requireAccessToken, async (req, res) => {
+    const parsed = updateGameSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid game update payload.' });
+      return;
+    }
+
+    const existing = store.getGameById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Game not found.' });
+      return;
+    }
+
+    let normalizedUrl: string | undefined;
+    let platform: string | undefined;
+    if (parsed.data.url !== undefined) {
+      const validation = await validateGameUrlStrict(parsed.data.url);
+      if (!validation.valid || !validation.normalizedUrl) {
+        res.status(400).json({ error: validation.error || 'Invalid game URL.' });
+        return;
+      }
+      normalizedUrl = validation.normalizedUrl;
+      platform = validation.platform || 'Web Game';
+    }
+
+    try {
+      const updated = await store.updateGame(existing.id, {
+        url: normalizedUrl,
+        name: parsed.data.name,
+        platform,
+        enabled: parsed.data.enabled,
+        strategyOverride: parsed.data.strategyOverride,
+      });
+
+      const entry = store.appendLog({
+        level: 'info',
+        source: 'config',
+        message: `Updated saved game "${updated?.name || existing.name}" in config.json.`,
+      });
+      engine.emit('log', entry);
+
+      const urlChanged = Boolean(normalizedUrl && normalizedUrl !== existing.url);
+      const activeToggledOff =
+        parsed.data.enabled === false && engine.getStatus().activeGameId === existing.id;
+
+      if (urlChanged && engine.getStatus().activeGameId === existing.id) {
+        await engine.syncWithConfig(`Updated URL for active game "${updated?.name}"`);
+      } else if (activeToggledOff) {
+        await engine.syncWithConfig(`Disabled active game "${existing.name}"`);
+      } else {
+        engine.emit('status', engine.getStatus());
+      }
+
+      res.json({
+        game: updated,
+        ...buildStatusPayload(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('DUPLICATE_URL:')) {
+        const dupName = msg.slice('DUPLICATE_URL:'.length);
+        res.status(409).json({
+          error: `Another saved game ("${dupName}") already uses this URL.`,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to update game.' });
+    }
+  });
+
+  app.patch('/api/games/:id/toggle', requireAccessToken, async (req, res) => {
+    const parsed = toggleGameSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid toggle payload.' });
+      return;
+    }
+
+    const existing = store.getGameById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Game not found.' });
+      return;
+    }
+
+    const updated = await store.updateGame(existing.id, { enabled: parsed.data.enabled });
+    const entry = store.appendLog({
+      level: 'info',
+      source: 'config',
+      message: `${parsed.data.enabled ? 'Enabled' : 'Disabled'} game "${existing.name}".`,
+    });
+    engine.emit('log', entry);
+
+    const activeId = engine.getStatus().activeGameId;
+    if (!parsed.data.enabled && activeId === existing.id) {
+      await engine.syncWithConfig(`Disabled active game "${existing.name}"`);
+    } else if (parsed.data.enabled && store.getConfig().automationEnabled && !activeId) {
+      await engine.syncWithConfig(`Enabled game "${existing.name}"`);
+    } else {
+      engine.emit('status', engine.getStatus());
+    }
+
+    res.json({
+      game: updated,
+      ...buildStatusPayload(),
+    });
+  });
+
+  app.delete('/api/games/:id', requireAccessToken, async (req, res) => {
+    const activeId = engine.getStatus().activeGameId;
+    const removed = await store.deleteGame(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Game not found.' });
+      return;
+    }
+
+    const entry = store.appendLog({
+      level: 'info',
+      source: 'config',
+      message: `Deleted saved game "${removed.name}" (${removed.url}) by user action.`,
+    });
+    engine.emit('log', entry);
+
+    if (activeId === removed.id) {
+      await engine.syncWithConfig(`Removed active game "${removed.name}"`);
+    } else {
+      engine.emit('status', engine.getStatus());
+    }
+
+    res.json({
+      removed,
+      ...buildStatusPayload(),
+    });
+  });
+
+  app.post('/api/games/:id/play', requireAccessToken, async (req, res) => {
+    const target = store.getGameById(req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Game not found.' });
+      return;
+    }
+
+    await engine.playSpecificGame(target.id, `Switched directly to "${target.name}"`);
+    res.json(buildStatusPayload());
+  });
+
+  // --- Backward-compatible Single-URL Endpoints ---
   app.put('/api/config/url', requireAccessToken, async (req, res) => {
     const parsed = urlBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -163,7 +407,6 @@ async function bootstrap() {
       return;
     }
 
-    const previous = store.getConfig();
     const label =
       parsed.data.label && parsed.data.label.trim().length > 0
         ? parsed.data.label.trim()
@@ -175,33 +418,30 @@ async function bootstrap() {
       await store.setAutomationEnabled(parsed.data.autoEnable);
     }
 
-    const actionWord = previous.gameUrl ? 'Updated' : 'Saved';
     const entry = store.appendLog({
       level: 'info',
       source: 'config',
-      message: `${actionWord} game URL permanently in config.json: ${validation.normalizedUrl} (${platform})`,
+      message: `Saved game URL permanently in config.json: ${validation.normalizedUrl} (${platform})`,
     });
     engine.emit('log', entry);
 
-    await engine.syncWithConfig(`${actionWord} game URL`);
+    await engine.syncWithConfig('Saved game URL');
     res.json(buildStatusPayload());
   });
 
   app.delete('/api/config/url', requireAccessToken, async (_req, res) => {
-    const previous = store.getConfig();
     await store.removeGameUrl();
     const entry = store.appendLog({
       level: 'info',
       source: 'config',
-      message: previous.gameUrl
-        ? `Removed saved game URL by user action: ${previous.gameUrl}`
-        : 'Removed saved game URL.',
+      message: 'Removed primary saved game URL by user action.',
     });
     engine.emit('log', entry);
     await engine.syncWithConfig('Game URL removed by user');
     res.json(buildStatusPayload());
   });
 
+  // --- Automation Controls ---
   app.put('/api/config/automation', requireAccessToken, async (req, res) => {
     const parsed = automationToggleSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -209,9 +449,8 @@ async function bootstrap() {
       return;
     }
 
-    const current = store.getConfig();
-    if (parsed.data.enabled && !current.gameUrl) {
-      res.status(400).json({ error: 'Save a game URL before enabling automation.' });
+    if (parsed.data.enabled && store.getEnabledGames().length === 0) {
+      res.status(400).json({ error: 'Add and enable at least one game URL before starting.' });
       return;
     }
 
@@ -221,12 +460,12 @@ async function bootstrap() {
       source: 'config',
       message: updated.automationEnabled
         ? 'Automation enabled and persisted to config.json.'
-        : 'Automation disabled and persisted to config.json.',
+        : 'Automation stopped and persisted to config.json.',
     });
     engine.emit('log', entry);
 
     await engine.syncWithConfig(
-      updated.automationEnabled ? 'Automation enabled by user' : 'Automation disabled by user'
+      updated.automationEnabled ? 'Automation enabled by user' : 'Automation stopped by user'
     );
     res.json(buildStatusPayload());
   });
@@ -261,7 +500,7 @@ async function bootstrap() {
     });
     engine.emit('log', entry);
 
-    if (store.getConfig().automationEnabled) {
+    if (store.getConfig().automationEnabled && !store.getConfig().paused) {
       await engine.restart('Applied updated automation settings');
     } else {
       engine.emit('status', engine.getStatus());
@@ -271,12 +510,12 @@ async function bootstrap() {
 
   app.post('/api/automation/pause', requireAccessToken, async (_req, res) => {
     const current = store.getConfig();
-    if (!current.gameUrl) {
-      res.status(400).json({ error: 'Save a game URL first.' });
+    if (store.getEnabledGames().length === 0) {
+      res.status(400).json({ error: 'No enabled games saved.' });
       return;
     }
     if (!current.automationEnabled) {
-      res.status(400).json({ error: 'Automation is currently disabled.' });
+      res.status(400).json({ error: 'Automation is currently stopped.' });
       return;
     }
     await store.setPaused(true);
@@ -285,9 +524,8 @@ async function bootstrap() {
   });
 
   app.post('/api/automation/resume', requireAccessToken, async (_req, res) => {
-    const current = store.getConfig();
-    if (!current.gameUrl) {
-      res.status(400).json({ error: 'Save a game URL first.' });
+    if (store.getEnabledGames().length === 0) {
+      res.status(400).json({ error: 'Add and enable a game URL first.' });
       return;
     }
     await store.setAutomationEnabled(true);
@@ -297,22 +535,18 @@ async function bootstrap() {
   });
 
   app.post('/api/automation/restart', requireAccessToken, async (_req, res) => {
-    const current = store.getConfig();
-    if (!current.gameUrl) {
-      res.status(400).json({ error: 'Save a game URL first.' });
+    if (store.getEnabledGames().length === 0) {
+      res.status(400).json({ error: 'Add and enable a game URL first.' });
       return;
     }
-    if (!current.automationEnabled) {
-      await store.setAutomationEnabled(true);
-    }
+    await store.setAutomationEnabled(true);
     await store.setPaused(false);
     await engine.restart('Manual restart from dashboard');
     res.json(buildStatusPayload());
   });
 
   app.post('/api/automation/probe', requireAccessToken, async (_req, res) => {
-    const current = store.getConfig();
-    if (!current.gameUrl) {
+    if (store.getGames().length === 0) {
       res.status(400).json({ error: 'Save a game URL first.' });
       return;
     }
@@ -352,7 +586,7 @@ async function bootstrap() {
     const entry = store.appendLog({
       level: 'info',
       source: 'system',
-      message: 'Activity log buffer cleared by user (saved game config untouched).',
+      message: 'Activity log buffer cleared by user (saved game library untouched).',
     });
     engine.emit('log', entry);
     res.json({ ok: true });

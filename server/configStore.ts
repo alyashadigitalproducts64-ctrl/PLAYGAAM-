@@ -4,11 +4,17 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import type {
   AutomationSettings,
+  AutomationStrategy,
+  GameAdapterId,
   GameConfig,
+  GameEntry,
+  GameStatus,
   LogEntry,
   SessionRecord,
   StorageInfo,
 } from '../shared/types.ts';
+import { resolveAdapterForUrl } from './gameAdapters.ts';
+import { deriveGameLabel, detectPlatform } from './urlSecurity.ts';
 
 export const DEFAULT_SETTINGS: AutomationSettings = {
   strategy: 'casual-arcade',
@@ -33,10 +39,25 @@ export const DEFAULT_SETTINGS: AutomationSettings = {
   },
 };
 
+export function canonicalizeGameUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    parsed.hash = '';
+    const hostname = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
+    return `${parsed.protocol.toLowerCase()}//${hostname}${parsed.port ? `:${parsed.port}` : ''}${pathname}${parsed.search}`;
+  } catch {
+    return raw.trim().toLowerCase();
+  }
+}
+
 function createDefaultConfig(): GameConfig {
   const now = new Date().toISOString();
   return {
-    version: 2,
+    version: 3,
+    games: [],
+    activeGameId: null,
+    lastPlayedGameId: null,
     gameUrl: null,
     gameLabel: '',
     platform: '',
@@ -62,7 +83,7 @@ interface PersistedHistory {
 }
 
 const MAX_LOGS = 300;
-const MAX_SESSIONS = 100;
+const MAX_SESSIONS = 150;
 
 function ensureWithinDir(baseDir: string, fileName: string): string {
   const resolved = path.resolve(baseDir, fileName);
@@ -78,16 +99,36 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
+function isValidStrategy(val: unknown): val is AutomationStrategy {
+  return (
+    val === 'casual-arcade' ||
+    val === 'action-wasd' ||
+    val === 'pointer-sweep' ||
+    val === 'idle-keepalive'
+  );
+}
+
+function isValidAdapterId(val: unknown): val is GameAdapterId {
+  return val === 'playgama' || val === 'html5-canvas' || val === 'generic-web';
+}
+
+function isValidGameStatus(val: unknown): val is GameStatus {
+  return (
+    val === 'idle' ||
+    val === 'queued' ||
+    val === 'playing' ||
+    val === 'cooldown' ||
+    val === 'paused' ||
+    val === 'disabled' ||
+    val === 'error' ||
+    val === 'incompatible'
+  );
+}
+
 function sanitizeSettings(raw: Partial<AutomationSettings> | undefined): AutomationSettings {
   const sched = raw?.schedule;
   return {
-    strategy:
-      raw?.strategy === 'casual-arcade' ||
-      raw?.strategy === 'action-wasd' ||
-      raw?.strategy === 'pointer-sweep' ||
-      raw?.strategy === 'idle-keepalive'
-        ? raw.strategy
-        : DEFAULT_SETTINGS.strategy,
+    strategy: isValidStrategy(raw?.strategy) ? raw.strategy : DEFAULT_SETTINGS.strategy,
     cycleEnabled:
       typeof raw?.cycleEnabled === 'boolean' ? raw.cycleEnabled : DEFAULT_SETTINGS.cycleEnabled,
     playDurationMinutes: clampNumber(
@@ -102,7 +143,12 @@ function sanitizeSettings(raw: Partial<AutomationSettings> | undefined): Automat
       240,
       DEFAULT_SETTINGS.idleDurationMinutes
     ),
-    actionIntervalMs: clampNumber(raw?.actionIntervalMs, 800, 60000, DEFAULT_SETTINGS.actionIntervalMs),
+    actionIntervalMs: clampNumber(
+      raw?.actionIntervalMs,
+      800,
+      60000,
+      DEFAULT_SETTINGS.actionIntervalMs
+    ),
     probeIntervalSeconds: clampNumber(
       raw?.probeIntervalSeconds,
       10,
@@ -148,18 +194,166 @@ function sanitizeSettings(raw: Partial<AutomationSettings> | undefined): Automat
   };
 }
 
-function mergeConfig(parsed: unknown): GameConfig | null {
+function sanitizeGameEntry(raw: unknown): GameEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
+  if (!rawUrl) return null;
+
+  const now = new Date().toISOString();
+  let host = '';
+  try {
+    host = new URL(rawUrl).hostname;
+  } catch {
+    return null;
+  }
+  const adapter = isValidAdapterId(obj.adapter) ? obj.adapter : resolveAdapterForUrl(rawUrl).id;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : true;
+
+  return {
+    id:
+      typeof obj.id === 'string' && obj.id.trim().length > 0
+        ? obj.id.trim().slice(0, 80)
+        : crypto.randomUUID(),
+    name:
+      typeof obj.name === 'string' && obj.name.trim().length > 0
+        ? obj.name.trim().slice(0, 120)
+        : deriveGameLabel(rawUrl),
+    url: rawUrl,
+    platform:
+      typeof obj.platform === 'string' && obj.platform.trim().length > 0
+        ? obj.platform.trim().slice(0, 64)
+        : detectPlatform(host),
+    adapter,
+    enabled,
+    strategyOverride: isValidStrategy(obj.strategyOverride) ? obj.strategyOverride : null,
+    status: !enabled
+      ? 'disabled'
+      : isValidGameStatus(obj.status) && obj.status !== 'playing'
+        ? obj.status
+        : 'idle',
+    lastPlayedAt: typeof obj.lastPlayedAt === 'string' ? obj.lastPlayedAt : null,
+    lastError: typeof obj.lastError === 'string' ? obj.lastError.slice(0, 300) : null,
+    totalSessions: typeof obj.totalSessions === 'number' && obj.totalSessions >= 0 ? Math.floor(obj.totalSessions) : 0,
+    completedSessions:
+      typeof obj.completedSessions === 'number' && obj.completedSessions >= 0
+        ? Math.floor(obj.completedSessions)
+        : 0,
+    totalPlayMs: typeof obj.totalPlayMs === 'number' && obj.totalPlayMs >= 0 ? Math.floor(obj.totalPlayMs) : 0,
+    totalActionsSent:
+      typeof obj.totalActionsSent === 'number' && obj.totalActionsSent >= 0
+        ? Math.floor(obj.totalActionsSent)
+        : 0,
+    canvasChanges:
+      typeof obj.canvasChanges === 'number' && obj.canvasChanges >= 0 ? Math.floor(obj.canvasChanges) : 0,
+    gameplayVerified: Boolean(obj.gameplayVerified),
+    startButtonClicked: Boolean(obj.startButtonClicked),
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
+  };
+}
+
+function syncLegacyMirrors(config: GameConfig): GameConfig {
+  const active =
+    config.games.find((g) => g.id === config.activeGameId) ??
+    config.games.find((g) => g.enabled) ??
+    config.games[0] ??
+    null;
+
+  return {
+    ...config,
+    gameUrl: active ? active.url : null,
+    gameLabel: active ? active.name : '',
+    platform: active ? active.platform : '',
+    urlSavedAt: active ? active.updatedAt : null,
+  };
+}
+
+function mergeConfig(parsed: unknown): { config: GameConfig; migratedFromSingle: boolean } | null {
   if (!parsed || typeof parsed !== 'object') return null;
   const obj = parsed as Record<string, unknown>;
   const now = new Date().toISOString();
-  const gameUrl =
+  let migratedFromSingle = false;
+
+  const games: GameEntry[] = [];
+  const seenCanonical = new Set<string>();
+
+  if (Array.isArray(obj.games)) {
+    for (const item of obj.games) {
+      const sanitized = sanitizeGameEntry(item);
+      if (!sanitized) continue;
+      const canon = canonicalizeGameUrl(sanitized.url);
+      if (seenCanonical.has(canon)) continue;
+      seenCanonical.add(canon);
+      games.push(sanitized);
+    }
+  }
+
+  // Zero-loss migration from v1 / v2 single-game config.json
+  const legacyUrl =
     typeof obj.gameUrl === 'string' && obj.gameUrl.trim().length > 0 ? obj.gameUrl.trim() : null;
-  const automationEnabled = Boolean(obj.automationEnabled) && gameUrl !== null;
-  return {
-    version: 2,
-    gameUrl,
-    gameLabel: typeof obj.gameLabel === 'string' ? obj.gameLabel.slice(0, 120) : '',
-    platform: typeof obj.platform === 'string' ? obj.platform.slice(0, 64) : '',
+  if (games.length === 0 && legacyUrl) {
+    migratedFromSingle = true;
+    let host = '';
+    try {
+      host = new URL(legacyUrl).hostname;
+    } catch {
+      host = '';
+    }
+    const label =
+      typeof obj.gameLabel === 'string' && obj.gameLabel.trim().length > 0
+        ? obj.gameLabel.trim().slice(0, 120)
+        : deriveGameLabel(legacyUrl);
+    const platform =
+      typeof obj.platform === 'string' && obj.platform.trim().length > 0
+        ? obj.platform.trim().slice(0, 64)
+        : detectPlatform(host);
+    const savedAt = typeof obj.urlSavedAt === 'string' ? obj.urlSavedAt : now;
+
+    games.push({
+      id: crypto.randomUUID(),
+      name: label,
+      url: legacyUrl,
+      platform,
+      adapter: resolveAdapterForUrl(legacyUrl).id,
+      enabled: true,
+      strategyOverride: null,
+      status: 'idle',
+      lastPlayedAt: null,
+      lastError: null,
+      totalSessions: 0,
+      completedSessions: 0,
+      totalPlayMs: 0,
+      totalActionsSent: 0,
+      canvasChanges: 0,
+      gameplayVerified: false,
+      startButtonClicked: false,
+      createdAt: savedAt,
+      updatedAt: savedAt,
+    });
+  } else if (typeof obj.version === 'number' && obj.version < 3) {
+    migratedFromSingle = true;
+  }
+
+  const hasEnabledGames = games.some((g) => g.enabled);
+  const automationEnabled = Boolean(obj.automationEnabled) && hasEnabledGames;
+  const activeGameId =
+    typeof obj.activeGameId === 'string' && games.some((g) => g.id === obj.activeGameId)
+      ? obj.activeGameId
+      : games.find((g) => g.enabled)?.id ?? null;
+  const lastPlayedGameId =
+    typeof obj.lastPlayedGameId === 'string' && games.some((g) => g.id === obj.lastPlayedGameId)
+      ? obj.lastPlayedGameId
+      : null;
+
+  const base: GameConfig = {
+    version: 3,
+    games,
+    activeGameId,
+    lastPlayedGameId,
+    gameUrl: null,
+    gameLabel: '',
+    platform: '',
     automationEnabled,
     paused: Boolean(obj.paused) && automationEnabled,
     settings: sanitizeSettings(obj.settings as Partial<AutomationSettings> | undefined),
@@ -167,6 +361,8 @@ function mergeConfig(parsed: unknown): GameConfig | null {
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
     urlSavedAt: typeof obj.urlSavedAt === 'string' ? obj.urlSavedAt : null,
   };
+
+  return { config: syncLegacyMirrors(base), migratedFromSingle };
 }
 
 async function atomicWriteJson(targetPath: string, data: unknown): Promise<void> {
@@ -213,35 +409,46 @@ export class ConfigStore {
     };
   }
 
-  async init(): Promise<{ restoredFromBackup: boolean; existedOnDisk: boolean }> {
+  async init(): Promise<{
+    restoredFromBackup: boolean;
+    existedOnDisk: boolean;
+    migratedFromSingle: boolean;
+  }> {
     await fs.mkdir(this.dataDir, { recursive: true });
 
     let restoredFromBackup = false;
     let existedOnDisk = false;
+    let migratedFromSingle = false;
 
     const primary = await this.tryReadConfig(this.configPath);
     if (primary) {
-      this.config = primary;
+      this.config = primary.config;
       existedOnDisk = true;
+      migratedFromSingle = primary.migratedFromSingle;
+      if (migratedFromSingle) {
+        await this.persistConfig();
+      }
     } else {
       const backup = await this.tryReadConfig(this.backupPath);
       if (backup) {
-        this.config = backup;
+        this.config = backup.config;
         restoredFromBackup = true;
         existedOnDisk = true;
-        await atomicWriteJson(this.configPath, this.config);
+        migratedFromSingle = backup.migratedFromSingle;
+        await this.persistConfig();
       } else {
         this.config = createDefaultConfig();
-        await atomicWriteJson(this.configPath, this.config);
-        await atomicWriteJson(this.backupPath, this.config);
+        await this.persistConfig();
       }
     }
 
     await this.loadHistory();
-    return { restoredFromBackup, existedOnDisk };
+    return { restoredFromBackup, existedOnDisk, migratedFromSingle };
   }
 
-  private async tryReadConfig(filePath: string): Promise<GameConfig | null> {
+  private async tryReadConfig(
+    filePath: string
+  ): Promise<{ config: GameConfig; migratedFromSingle: boolean } | null> {
     try {
       const raw = await fs.readFile(filePath, 'utf8');
       const parsed = JSON.parse(raw);
@@ -280,6 +487,7 @@ export class ConfigStore {
   getConfig(): GameConfig {
     return {
       ...this.config,
+      games: this.config.games.map((g) => ({ ...g })),
       settings: {
         ...this.config.settings,
         schedule: { ...this.config.settings.schedule },
@@ -287,7 +495,41 @@ export class ConfigStore {
     };
   }
 
+  getGames(): GameEntry[] {
+    return this.config.games.map((g) => ({ ...g }));
+  }
+
+  getGameById(id: string | null | undefined): GameEntry | null {
+    if (!id) return null;
+    const found = this.config.games.find((g) => g.id === id);
+    return found ? { ...found } : null;
+  }
+
+  getEnabledGames(): GameEntry[] {
+    return this.config.games.filter((g) => g.enabled).map((g) => ({ ...g }));
+  }
+
+  findGameByCanonicalUrl(url: string, excludeId?: string): GameEntry | null {
+    const target = canonicalizeGameUrl(url);
+    const found = this.config.games.find(
+      (g) => g.id !== excludeId && canonicalizeGameUrl(g.url) === target
+    );
+    return found ? { ...found } : null;
+  }
+
+  selectNextEnabledGame(afterGameId?: string | null): GameEntry | null {
+    const enabled = this.config.games.filter((g) => g.enabled);
+    if (enabled.length === 0) return null;
+    if (enabled.length === 1) return { ...enabled[0] };
+    const pivot = afterGameId ?? this.config.lastPlayedGameId;
+    if (!pivot) return { ...enabled[0] };
+    const idx = enabled.findIndex((g) => g.id === pivot);
+    const nextIdx = idx === -1 ? 0 : (idx + 1) % enabled.length;
+    return { ...enabled[nextIdx] };
+  }
+
   private async persistConfig(): Promise<void> {
+    this.config = syncLegacyMirrors(this.config);
     const snapshot = this.getConfig();
     this.writeQueue = this.writeQueue.then(async () => {
       await atomicWriteJson(this.configPath, snapshot);
@@ -296,42 +538,220 @@ export class ConfigStore {
     await this.writeQueue;
   }
 
-  async saveGameUrl(url: string, label: string, platform: string): Promise<GameConfig> {
+  async addGame(input: {
+    url: string;
+    name?: string;
+    platform?: string;
+    enabled?: boolean;
+    strategyOverride?: AutomationStrategy | null;
+  }): Promise<GameEntry> {
+    const duplicate = this.findGameByCanonicalUrl(input.url);
+    if (duplicate) {
+      throw new Error(`DUPLICATE_URL:${duplicate.name}`);
+    }
+
     const now = new Date().toISOString();
-    this.config = {
-      ...this.config,
-      gameUrl: url,
-      gameLabel: label.slice(0, 120),
-      platform: platform.slice(0, 64),
-      paused: false,
-      urlSavedAt: now,
+    let host = '';
+    try {
+      host = new URL(input.url).hostname;
+    } catch {
+      host = '';
+    }
+    const enabled = input.enabled !== false;
+    const entry: GameEntry = {
+      id: crypto.randomUUID(),
+      name:
+        input.name && input.name.trim().length > 0
+          ? input.name.trim().slice(0, 120)
+          : deriveGameLabel(input.url),
+      url: input.url.trim(),
+      platform:
+        input.platform && input.platform.trim().length > 0
+          ? input.platform.trim().slice(0, 64)
+          : detectPlatform(host),
+      adapter: resolveAdapterForUrl(input.url).id,
+      enabled,
+      strategyOverride: isValidStrategy(input.strategyOverride) ? input.strategyOverride : null,
+      status: enabled ? 'queued' : 'disabled',
+      lastPlayedAt: null,
+      lastError: null,
+      totalSessions: 0,
+      completedSessions: 0,
+      totalPlayMs: 0,
+      totalActionsSent: 0,
+      canvasChanges: 0,
+      gameplayVerified: false,
+      startButtonClicked: false,
+      createdAt: now,
       updatedAt: now,
     };
+
+    this.config.games.push(entry);
+    if (!this.config.activeGameId && enabled) {
+      this.config.activeGameId = entry.id;
+    }
+    this.config.updatedAt = now;
+    await this.persistConfig();
+    return { ...entry };
+  }
+
+  async updateGame(
+    id: string,
+    patch: {
+      url?: string;
+      name?: string;
+      platform?: string;
+      enabled?: boolean;
+      strategyOverride?: AutomationStrategy | null;
+    }
+  ): Promise<GameEntry | null> {
+    const target = this.config.games.find((g) => g.id === id);
+    if (!target) return null;
+
+    if (patch.url !== undefined && patch.url.trim().length > 0) {
+      const nextUrl = patch.url.trim();
+      const dup = this.findGameByCanonicalUrl(nextUrl, id);
+      if (dup) {
+        throw new Error(`DUPLICATE_URL:${dup.name}`);
+      }
+      let host = '';
+      try {
+        host = new URL(nextUrl).hostname;
+      } catch {
+        host = '';
+      }
+      target.url = nextUrl;
+      target.platform =
+        patch.platform && patch.platform.trim().length > 0
+          ? patch.platform.trim().slice(0, 64)
+          : detectPlatform(host);
+      target.adapter = resolveAdapterForUrl(nextUrl).id;
+      target.lastError = null;
+    }
+
+    if (patch.name !== undefined && patch.name.trim().length > 0) {
+      target.name = patch.name.trim().slice(0, 120);
+    }
+
+    if (patch.enabled !== undefined) {
+      target.enabled = Boolean(patch.enabled);
+      target.status = target.enabled ? (target.status === 'disabled' ? 'queued' : target.status) : 'disabled';
+    }
+
+    if (patch.strategyOverride !== undefined) {
+      target.strategyOverride = isValidStrategy(patch.strategyOverride)
+        ? patch.strategyOverride
+        : null;
+    }
+
+    const now = new Date().toISOString();
+    target.updatedAt = now;
+    this.config.updatedAt = now;
+
+    if (!this.config.games.some((g) => g.enabled)) {
+      this.config.automationEnabled = false;
+      this.config.paused = false;
+    }
+
+    await this.persistConfig();
+    return { ...target };
+  }
+
+  async deleteGame(id: string): Promise<GameEntry | null> {
+    const idx = this.config.games.findIndex((g) => g.id === id);
+    if (idx === -1) return null;
+    const [removed] = this.config.games.splice(idx, 1);
+
+    if (this.config.activeGameId === id) {
+      this.config.activeGameId = this.config.games.find((g) => g.enabled)?.id ?? null;
+    }
+    if (this.config.lastPlayedGameId === id) {
+      this.config.lastPlayedGameId = null;
+    }
+    if (!this.config.games.some((g) => g.enabled)) {
+      this.config.automationEnabled = false;
+      this.config.paused = false;
+    }
+
+    this.config.updatedAt = new Date().toISOString();
+    await this.persistConfig();
+    return removed;
+  }
+
+  updateGameRuntimeStats(
+    id: string,
+    patch: Partial<
+      Pick<
+        GameEntry,
+        | 'status'
+        | 'lastPlayedAt'
+        | 'lastError'
+        | 'totalSessions'
+        | 'completedSessions'
+        | 'totalPlayMs'
+        | 'totalActionsSent'
+        | 'canvasChanges'
+        | 'gameplayVerified'
+        | 'startButtonClicked'
+      >
+    >,
+    flushImmediately = false
+  ): void {
+    const target = this.config.games.find((g) => g.id === id);
+    if (!target) return;
+    Object.assign(target, patch);
+    target.updatedAt = new Date().toISOString();
+    this.config.updatedAt = target.updatedAt;
+    if (flushImmediately) {
+      void this.persistConfig();
+    }
+  }
+
+  async flushConfigNow(): Promise<void> {
+    await this.persistConfig();
+  }
+
+  async setActiveAndLastPlayed(activeId: string | null, markLastPlayed?: string): Promise<void> {
+    this.config.activeGameId = activeId;
+    if (markLastPlayed) {
+      this.config.lastPlayedGameId = markLastPlayed;
+    }
+    this.config.updatedAt = new Date().toISOString();
+    await this.persistConfig();
+  }
+
+  /** Backward-compatible single-URL save wrapper (updates primary game or adds new entry). */
+  async saveGameUrl(url: string, label: string, platform: string): Promise<GameConfig> {
+    const existing = this.findGameByCanonicalUrl(url);
+    if (existing) {
+      await this.updateGame(existing.id, { url, name: label, platform, enabled: true });
+      this.config.activeGameId = existing.id;
+    } else if (this.config.games.length === 0) {
+      const added = await this.addGame({ url, name: label, platform, enabled: true });
+      this.config.activeGameId = added.id;
+    } else {
+      const added = await this.addGame({ url, name: label, platform, enabled: true });
+      this.config.activeGameId = added.id;
+    }
     await this.persistConfig();
     return this.getConfig();
   }
 
+  /** Backward-compatible remove wrapper (removes active/first game only). */
   async removeGameUrl(): Promise<GameConfig> {
-    const now = new Date().toISOString();
-    this.config = {
-      ...this.config,
-      gameUrl: null,
-      gameLabel: '',
-      platform: '',
-      automationEnabled: false,
-      paused: false,
-      urlSavedAt: null,
-      updatedAt: now,
-    };
-    await this.persistConfig();
+    const targetId = this.config.activeGameId ?? this.config.games[0]?.id;
+    if (targetId) {
+      await this.deleteGame(targetId);
+    }
     return this.getConfig();
   }
 
   async setAutomationEnabled(enabled: boolean): Promise<GameConfig> {
     const now = new Date().toISOString();
+    const hasEnabled = this.config.games.some((g) => g.enabled);
     this.config = {
       ...this.config,
-      automationEnabled: enabled && this.config.gameUrl !== null,
+      automationEnabled: enabled && hasEnabled,
       paused: false,
       updatedAt: now,
     };
@@ -343,7 +763,7 @@ export class ConfigStore {
     const now = new Date().toISOString();
     this.config = {
       ...this.config,
-      paused: paused && this.config.automationEnabled && this.config.gameUrl !== null,
+      paused: paused && this.config.automationEnabled && this.config.games.some((g) => g.enabled),
       updatedAt: now,
     };
     await this.persistConfig();
@@ -399,12 +819,15 @@ export class ConfigStore {
   }
 
   recordSessionStart(session: SessionRecord): void {
-    // Guarantee no duplicate active sessions exist in history
     const now = new Date().toISOString();
     for (const existing of this.history.sessions) {
       if (existing.status === 'active') {
         existing.status = 'completed';
         existing.endedAt = now;
+        existing.durationMs = Math.max(
+          0,
+          Date.now() - new Date(existing.startedAt).getTime()
+        );
         existing.note = existing.note || 'Closed before starting next session';
       }
     }
@@ -433,6 +856,27 @@ export class ConfigStore {
       totalChecksCompleted: this.history.totalChecksCompleted,
       totalRestarts: this.history.totalRestarts,
       totalCyclesCompleted: this.history.totalCyclesCompleted,
+    };
+  }
+
+  getAggregateGameStats(): {
+    totalGames: number;
+    enabledGames: number;
+    totalCompletedSessions: number;
+    totalGameplayHours: number;
+  } {
+    const totalGames = this.config.games.length;
+    const enabledGames = this.config.games.filter((g) => g.enabled).length;
+    const totalCompletedSessions = this.config.games.reduce(
+      (sum, g) => sum + g.completedSessions,
+      0
+    );
+    const totalPlayMs = this.config.games.reduce((sum, g) => sum + g.totalPlayMs, 0);
+    return {
+      totalGames,
+      enabledGames,
+      totalCompletedSessions,
+      totalGameplayHours: Math.round((totalPlayMs / 3_600_000) * 100) / 100,
     };
   }
 

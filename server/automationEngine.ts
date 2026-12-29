@@ -8,7 +8,9 @@ import type {
   AutomationStrategy,
   BrowserDiagnostics,
   CyclePhase,
+  GameAdapterId,
   GameConfig,
+  GameEntry,
   LogEntry,
   LogLevel,
   ProbeSnapshot,
@@ -17,6 +19,7 @@ import type {
   SessionRecord,
 } from '../shared/types.ts';
 import type { ConfigStore } from './configStore.ts';
+import { findLargestVisibleCanvas, getAdapterById, resolveAdapterForUrl } from './gameAdapters.ts';
 import { isSafeOutboundUrl } from './urlSecurity.ts';
 
 const SYSTEM_CHROME_CANDIDATES = [
@@ -26,20 +29,6 @@ const SYSTEM_CHROME_CANDIDATES = [
   '/usr/bin/google-chrome-stable',
   '/snap/bin/chromium',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-];
-
-const START_BUTTON_PATTERNS = [
-  /^play$/i,
-  /^play now$/i,
-  /^start$/i,
-  /^start game$/i,
-  /^continue$/i,
-  /^resume$/i,
-  /^tap to play$/i,
-  /^click to play$/i,
-  /^try again$/i,
-  /^restart$/i,
-  /^new game$/i,
 ];
 
 function isExecutableFile(filePath: string): boolean {
@@ -57,7 +46,6 @@ function scanPlaywrightDir(rootDir: string): string | null {
   try {
     if (!fs.existsSync(rootDir)) return null;
     const entries = fs.readdirSync(rootDir, { withFileTypes: true });
-    // Prefer full chromium over headless shell
     const sorted = [...entries].sort((a, b) => {
       const aShell = a.name.includes('headless_shell') ? 1 : 0;
       const bShell = b.name.includes('headless_shell') ? 1 : 0;
@@ -77,7 +65,6 @@ function scanPlaywrightDir(rootDir: string): string | null {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       if (!entry.name.includes('chrom')) continue;
       const entryPath = path.join(rootDir, entry.name);
-      // Check direct chrome-headless-shell symlink target
       const directShell = path.join(entryPath, 'chrome-headless-shell');
       if (isExecutableFile(directShell)) return directShell;
 
@@ -225,13 +212,10 @@ function pickActionForStrategy(strategy: AutomationStrategy): {
 }
 
 export interface EngineOptions {
-  /** Only for isolated automated tests against a local HTML5 fixture. Never set in production server.ts. */
+  /** Only for isolated automated tests against local HTML5 fixtures. Never enabled in server.ts. */
   allowLoopbackForTest?: boolean;
-  /** Override play duration (ms) for accelerated scheduler tests. */
   playDurationMsOverride?: number;
-  /** Override idle duration (ms) for accelerated scheduler tests. */
   idleDurationMsOverride?: number;
-  /** Override action interval (ms) for accelerated tests. */
   actionIntervalMsOverride?: number;
 }
 
@@ -280,12 +264,18 @@ export class AutomationEngine extends EventEmitter {
   private phaseStartedAt: string | null = null;
   private phaseEndsAt: string | null = null;
 
+  private activeGameId: string | null = null;
+  private activeGameName: string | null = null;
+  private activeGameUrl: string | null = null;
+  private activeGameAdapter: GameAdapterId | null = null;
+  private sessionStartedMs: number | null = null;
   private sessionStartedAt: string | null = null;
   private currentSessionId: string | null = null;
   private sessionActionsSent = 0;
   private sessionChecksCompleted = 0;
   private consecutiveErrors = 0;
   private lastError: string | null = null;
+  private compatibilityIssue: string | null = null;
   private lastActionAt: string | null = null;
   private lastActionLabel: string | null = null;
   private nextCycleAt: string | null = null;
@@ -372,10 +362,14 @@ export class AutomationEngine extends EventEmitter {
   getStatus(): RuntimeStatus {
     const config = this.store.getConfig();
     const counters = this.store.getCounters();
+    const agg = this.store.getAggregateGameStats();
     const mem = process.memoryUsage();
     const cpu = process.cpuUsage();
     const playDurationMs = this.getEffectivePlayDurationMs(config);
     const idleDurationMs = this.getEffectiveIdleDurationMs(config);
+    const nextGame = this.store.selectNextEnabledGame(
+      this.activeGameId ?? config.lastPlayedGameId
+    );
 
     return {
       state: this.state,
@@ -384,6 +378,16 @@ export class AutomationEngine extends EventEmitter {
       serverStartedAt: this.serverStartedAt,
       sessionStartedAt: this.sessionStartedAt,
       currentSessionId: this.currentSessionId,
+      activeGameId: this.activeGameId,
+      activeGameName: this.activeGameName,
+      activeGameUrl: this.activeGameUrl,
+      activeGameAdapter: this.activeGameAdapter,
+      nextGameId: nextGame?.id ?? null,
+      nextGameName: nextGame?.name ?? null,
+      totalGames: agg.totalGames,
+      enabledGames: agg.enabledGames,
+      totalCompletedSessions: agg.totalCompletedSessions,
+      totalGameplayHours: agg.totalGameplayHours,
       cyclePhase: this.cyclePhase,
       cycleNumber: this.cycleNumber,
       phaseStartedAt: this.phaseStartedAt,
@@ -398,6 +402,7 @@ export class AutomationEngine extends EventEmitter {
       consecutiveErrors: this.consecutiveErrors,
       maxConsecutiveRetries: this.getMaxConsecutiveRetries(config),
       lastError: this.lastError,
+      compatibilityIssue: this.compatibilityIssue,
       lastActionAt: this.lastActionAt,
       lastActionLabel: this.lastActionLabel,
       nextCycleAt: this.nextCycleAt,
@@ -420,6 +425,7 @@ export class AutomationEngine extends EventEmitter {
   async startOnBoot(): Promise<void> {
     this.browserDiagnostics = detectChromium();
     const config = this.store.getConfig();
+    const enabled = this.store.getEnabledGames();
 
     if (this.browserDiagnostics.available) {
       this.log(
@@ -447,23 +453,35 @@ export class AutomationEngine extends EventEmitter {
       void this.reconcileSchedule();
     }, 60_000);
 
-    if (config.gameUrl && config.automationEnabled && config.paused) {
+    if (enabled.length > 0 && config.automationEnabled && config.paused) {
       this.state = 'paused';
       this.cyclePhase = 'paused';
-      this.log('info', 'scheduler', `Loaded saved game (${config.gameUrl}). Scheduler is currently paused.`);
+      this.log(
+        'info',
+        'scheduler',
+        `Loaded ${config.games.length} saved game(s) (${enabled.length} enabled). Scheduler is currently paused.`
+      );
       this.emitStatus();
-    } else if (config.gameUrl && config.automationEnabled) {
-      this.log('info', 'scheduler', `Auto-resuming saved game on boot: ${config.gameUrl}`);
+    } else if (enabled.length > 0 && config.automationEnabled) {
+      this.log(
+        'info',
+        'scheduler',
+        `Auto-resuming multi-game rotation on boot (${enabled.length} enabled of ${config.games.length} saved).`
+      );
       await this.start();
-    } else if (config.gameUrl) {
+    } else if (config.games.length > 0) {
       this.state = 'stopped';
       this.cyclePhase = 'none';
-      this.log('info', 'config', `Loaded saved game URL (${config.gameUrl}). Automation is currently disabled.`);
+      this.log(
+        'info',
+        'config',
+        `Loaded ${config.games.length} saved game(s). Automation is currently stopped.`
+      );
       this.emitStatus();
     } else {
       this.state = 'idle';
       this.cyclePhase = 'none';
-      this.log('info', 'system', 'Ready. Save a game URL to begin 24/7 automated execution.');
+      this.log('info', 'system', 'Ready. Add one or more game URLs to begin 24/7 automated rotation.');
       this.emitStatus();
     }
   }
@@ -471,7 +489,9 @@ export class AutomationEngine extends EventEmitter {
   private async reconcileSchedule(): Promise<void> {
     if (this.shuttingDown) return;
     const config = this.store.getConfig();
-    if (!config.gameUrl || !config.automationEnabled || config.paused) return;
+    if (this.store.getEnabledGames().length === 0 || !config.automationEnabled || config.paused) {
+      return;
+    }
 
     const active = isWithinActiveSchedule(config);
     if (
@@ -493,17 +513,22 @@ export class AutomationEngine extends EventEmitter {
         this.emitStatus();
       });
     } else if (active && this.state === 'scheduled-pause') {
-      this.log('info', 'scheduler', 'Entered configured active hours. Resuming automation automatically.');
+      this.log('info', 'scheduler', 'Entered configured active hours. Resuming automation rotation.');
       await this.start();
     }
   }
 
   async syncWithConfig(reason: string): Promise<void> {
+    const enabled = this.store.getEnabledGames();
     const config = this.store.getConfig();
-    if (!config.gameUrl) {
-      await this.stop('No game URL saved.');
-      this.state = 'idle';
+    if (enabled.length === 0) {
+      await this.stop(config.games.length === 0 ? 'No game URLs saved.' : 'No enabled games available.');
+      this.state = config.games.length === 0 ? 'idle' : 'stopped';
       this.cyclePhase = 'none';
+      this.activeGameId = null;
+      this.activeGameName = null;
+      this.activeGameUrl = null;
+      this.activeGameAdapter = null;
       this.lastProbe = null;
       this.lastScreenshot = null;
       this.lastScreenshotAt = null;
@@ -512,6 +537,7 @@ export class AutomationEngine extends EventEmitter {
       this.startButtonClicked = false;
       this.canvasChangedCount = 0;
       this.frameCount = 0;
+      this.compatibilityIssue = null;
       this.emitStatus();
       return;
     }
@@ -526,19 +552,54 @@ export class AutomationEngine extends EventEmitter {
       return;
     }
 
+    // If currently playing a game that is still enabled, don't unnecessarily kill it unless restarting explicitly
+    if (
+      this.activeGameId &&
+      enabled.some((g) => g.id === this.activeGameId) &&
+      (this.state === 'running' || this.state === 'probing' || this.state === 'idle-cycle') &&
+      reason.startsWith('Added')
+    ) {
+      this.emitStatus();
+      return;
+    }
+
     await this.restart(reason);
   }
 
-  async start(): Promise<void> {
+  async playSpecificGame(gameId: string, reason = 'Manual switch requested'): Promise<void> {
+    const game = this.store.getGameById(gameId);
+    if (!game) throw new Error('Game not found.');
+    if (!game.enabled) {
+      await this.store.updateGame(gameId, { enabled: true });
+    }
+    await this.store.setAutomationEnabled(true);
+    await this.store.setPaused(false);
+    this.consecutiveErrors = 0;
+    await this.runExclusive(async () => {
+      this.loopToken += 1;
+      this.clearTimers();
+      await this.teardownSession('completed', reason);
+    });
+    await this.start(gameId);
+  }
+
+  async start(preferredGameId?: string): Promise<void> {
     return this.runExclusive(async () => {
       if (this.shuttingDown) return;
       const config = this.store.getConfig();
-      if (!config.gameUrl) {
-        this.state = 'idle';
+      const enabled = this.store.getEnabledGames();
+
+      if (enabled.length === 0) {
+        this.state = config.games.length === 0 ? 'idle' : 'stopped';
         this.cyclePhase = 'none';
+        this.activeGameId = null;
+        this.activeGameName = null;
+        this.activeGameUrl = null;
+        this.activeGameAdapter = null;
         this.emitStatus();
         return;
       }
+
       if (!config.automationEnabled || config.paused) {
         this.state = config.paused ? 'paused' : 'stopped';
         this.cyclePhase = config.paused ? 'paused' : 'none';
@@ -554,25 +615,55 @@ export class AutomationEngine extends EventEmitter {
         return;
       }
 
-      // Guarantee zero duplicate sessions before starting
+      // Enforce single active session invariant
       this.clearTimers();
       this.loopToken += 1;
       const myToken = this.loopToken;
       await this.teardownSession('completed', 'Transitioning to next PLAYING cycle');
+
+      // Select game: explicit target if enabled, otherwise fair round-robin next enabled game
+      const targetGame: GameEntry | null =
+        (preferredGameId && enabled.find((g) => g.id === preferredGameId)) ||
+        this.store.selectNextEnabledGame(config.lastPlayedGameId);
+
+      if (!targetGame) {
+        this.state = 'stopped';
+        this.cyclePhase = 'none';
+        this.emitStatus();
+        return;
+      }
 
       this.browserDiagnostics = detectChromium();
       this.cycleNumber += 1;
       this.cyclePhase = 'playing';
       const nowIso = new Date().toISOString();
       this.phaseStartedAt = nowIso;
-      this.lastError = null;
       this.sessionStartedAt = nowIso;
+      this.sessionStartedMs = Date.now();
+      this.activeGameId = targetGame.id;
+      this.activeGameName = targetGame.name;
+      this.activeGameUrl = targetGame.url;
+      this.activeGameAdapter = targetGame.adapter;
+      this.lastError = null;
+      this.compatibilityIssue = null;
       this.sessionActionsSent = 0;
       this.sessionChecksCompleted = 0;
       this.canvasChangedCount = 0;
       this.startButtonClicked = false;
       this.lastCanvasHash = null;
       this.currentSessionId = crypto.randomUUID();
+
+      await this.store.setActiveAndLastPlayed(targetGame.id, targetGame.id);
+      this.store.updateGameRuntimeStats(
+        targetGame.id,
+        {
+          status: 'playing',
+          lastPlayedAt: nowIso,
+          lastError: null,
+          totalSessions: targetGame.totalSessions + 1,
+        },
+        true
+      );
 
       const playMs = this.getEffectivePlayDurationMs(config);
       const idleMs = this.getEffectiveIdleDurationMs(config);
@@ -587,12 +678,16 @@ export class AutomationEngine extends EventEmitter {
 
       const sessionRecord: SessionRecord = {
         id: this.currentSessionId,
-        gameUrl: config.gameUrl,
-        platform: config.platform || 'Web Game',
+        gameId: targetGame.id,
+        gameName: targetGame.name,
+        gameUrl: targetGame.url,
+        platform: targetGame.platform || 'Web Game',
+        adapter: targetGame.adapter,
         mode: this.browserDiagnostics.available ? 'playwright' : 'monitor-only',
         cycleNumber: this.cycleNumber,
-        startedAt: this.sessionStartedAt,
+        startedAt: nowIso,
         endedAt: null,
+        durationMs: 0,
         status: 'active',
         actionsSent: 0,
         checksCompleted: 0,
@@ -601,8 +696,8 @@ export class AutomationEngine extends EventEmitter {
         lastHttpStatus: null,
         lastLatencyMs: null,
         note: config.settings.cycleEnabled
-          ? `Cycle #${this.cycleNumber} PLAYING phase (${Math.round(playMs / 1000)}s play / ${Math.round(idleMs / 1000)}s idle)`
-          : `Cycle #${this.cycleNumber} continuous run`,
+          ? `Cycle #${this.cycleNumber}: PLAYING "${targetGame.name}" (${this.formatPhaseDuration(playMs)} play / ${this.formatPhaseDuration(idleMs)} idle)`
+          : `Cycle #${this.cycleNumber}: Continuous "${targetGame.name}"`,
       };
       this.store.recordSessionStart(sessionRecord);
 
@@ -610,7 +705,7 @@ export class AutomationEngine extends EventEmitter {
         this.log(
           'info',
           'scheduler',
-          `Cycle #${this.cycleNumber}: Entering PLAYING phase for ${this.formatPhaseDuration(playMs)}.`
+          `Cycle #${this.cycleNumber}: Selected "${targetGame.name}" (${targetGame.platform}). Playing for ${this.formatPhaseDuration(playMs)}.`
         );
         this.phaseTimer = setTimeout(() => {
           void this.enterIdleCycle(myToken);
@@ -618,9 +713,9 @@ export class AutomationEngine extends EventEmitter {
       }
 
       if (this.browserDiagnostics.available) {
-        await this.startPlaywrightSession(config, myToken);
+        await this.startPlaywrightSession(config, targetGame, myToken);
       } else {
-        await this.startMonitorSession(config, myToken);
+        await this.startMonitorSession(config, targetGame, myToken);
       }
     });
   }
@@ -629,16 +724,20 @@ export class AutomationEngine extends EventEmitter {
     await this.runExclusive(async () => {
       if (token !== this.loopToken || this.shuttingDown) return;
       const config = this.store.getConfig();
-      if (!config.gameUrl || !config.automationEnabled || config.paused) return;
+      if (this.store.getEnabledGames().length === 0 || !config.automationEnabled || config.paused) {
+        return;
+      }
 
       this.clearTimers();
       this.loopToken += 1;
       const idleToken = this.loopToken;
 
       const idleMs = this.getEffectiveIdleDurationMs(config);
+      const finishedGameName = this.activeGameName || 'game';
       await this.teardownSession(
         'completed',
-        `Cycle #${this.cycleNumber} PLAYING phase completed; entering IDLE cooldown`
+        `Cycle #${this.cycleNumber} completed for "${finishedGameName}"; entering IDLE cooldown`,
+        true
       );
 
       this.store.incrementCyclesCompleted(1);
@@ -648,12 +747,15 @@ export class AutomationEngine extends EventEmitter {
       const endIso = new Date(Date.now() + idleMs).toISOString();
       this.phaseEndsAt = endIso;
       this.nextCycleAt = endIso;
-      this.lastActionLabel = 'Idle cooldown (browser closed)';
+      const nextGame = this.store.selectNextEnabledGame(config.lastPlayedGameId);
+      this.lastActionLabel = nextGame
+        ? `Idle cooldown · next: ${nextGame.name}`
+        : 'Idle cooldown (browser closed)';
 
       this.log(
         'info',
         'scheduler',
-        `Cycle #${this.cycleNumber}: Browser closed cleanly. Entering IDLE phase for ${this.formatPhaseDuration(idleMs)}.`
+        `Cycle #${this.cycleNumber}: Browser closed cleanly after "${finishedGameName}". Entering IDLE for ${this.formatPhaseDuration(idleMs)}${nextGame ? ` (next: "${nextGame.name}")` : ''}.`
       );
       this.emitStatus();
 
@@ -669,7 +771,11 @@ export class AutomationEngine extends EventEmitter {
     return this.runExclusive(async () => {
       this.loopToken += 1;
       this.clearTimers();
+      const gameId = this.activeGameId;
       await this.teardownSession('stopped', reason);
+      if (gameId) {
+        this.store.updateGameRuntimeStats(gameId, { status: 'paused' }, true);
+      }
       this.state = 'paused';
       this.cyclePhase = 'paused';
       this.phaseEndsAt = null;
@@ -682,15 +788,26 @@ export class AutomationEngine extends EventEmitter {
 
   async resume(reason = 'Resumed by user'): Promise<void> {
     this.log('info', 'scheduler', reason);
-    await this.start();
+    await this.start(this.activeGameId ?? undefined);
   }
 
   async stop(reason = 'Stopped by user'): Promise<void> {
     return this.runExclusive(async () => {
       this.loopToken += 1;
       this.clearTimers();
+      const gameId = this.activeGameId;
       await this.teardownSession('stopped', reason);
-      this.state = this.store.getConfig().gameUrl ? 'stopped' : 'idle';
+      if (gameId) {
+        const g = this.store.getGameById(gameId);
+        if (g) {
+          this.store.updateGameRuntimeStats(
+            gameId,
+            { status: g.enabled ? 'idle' : 'disabled' },
+            true
+          );
+        }
+      }
+      this.state = this.store.getConfig().games.length > 0 ? 'stopped' : 'idle';
       this.cyclePhase = 'none';
       this.phaseStartedAt = null;
       this.phaseEndsAt = null;
@@ -704,27 +821,33 @@ export class AutomationEngine extends EventEmitter {
     if (this.shuttingDown) return;
     this.store.incrementRestarts(1);
     this.consecutiveErrors = 0;
+    const preferred = this.activeGameId ?? undefined;
     await this.runExclusive(async () => {
       this.loopToken += 1;
       this.clearTimers();
       await this.teardownSession('completed', reason);
       this.log('info', 'scheduler', `Restarting automation cycle: ${reason}`);
     });
-    await this.start();
+    const stillEnabled = preferred ? this.store.getGameById(preferred)?.enabled : false;
+    await this.start(stillEnabled ? preferred : undefined);
   }
 
   async runImmediateProbeOrCapture(): Promise<ProbeSnapshot | null> {
-    const config = this.store.getConfig();
-    if (!config.gameUrl) return null;
+    const targetUrl =
+      this.activeGameUrl ?? this.store.getEnabledGames()[0]?.url ?? this.store.getGames()[0]?.url;
+    if (!targetUrl) return null;
 
-    if (this.page && this.state === 'running') {
-      await this.captureScreenshot();
-      await this.performOneInputStep(config);
-      await this.captureScreenshot();
-      return this.lastProbe;
+    if (this.page && this.state === 'running' && this.activeGameId) {
+      const game = this.store.getGameById(this.activeGameId);
+      if (game) {
+        await this.captureScreenshot();
+        await this.performOneInputStep(this.store.getConfig(), game);
+        await this.captureScreenshot();
+        return this.lastProbe;
+      }
     }
 
-    const probe = await this.performSafeHttpProbe(config.gameUrl);
+    const probe = await this.performSafeHttpProbe(targetUrl);
     this.lastProbe = probe;
     this.store.incrementChecks(1);
     this.sessionChecksCompleted += 1;
@@ -748,17 +871,6 @@ export class AutomationEngine extends EventEmitter {
     return probe;
   }
 
-  /** Helper used by tests to simulate a real browser process crash cleanly. */
-  async simulateBrowserCrashForTest(): Promise<boolean> {
-    if (!this.browserPid) return false;
-    try {
-      process.kill(this.browserPid, 'SIGKILL');
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   private formatPhaseDuration(ms: number): string {
     if (ms >= 60_000) {
       return `${Math.round(ms / 60_000)}m`;
@@ -778,16 +890,20 @@ export class AutomationEngine extends EventEmitter {
     return isSafeOutboundUrl(url);
   }
 
-  private async startMonitorSession(config: GameConfig, token: number): Promise<void> {
+  private async startMonitorSession(
+    config: GameConfig,
+    game: GameEntry,
+    token: number
+  ): Promise<void> {
     this.state = 'probing';
     this.emitStatus();
 
     const executeCycle = async () => {
-      if (token !== this.loopToken || this.shuttingDown || !config.gameUrl) return;
+      if (token !== this.loopToken || this.shuttingDown) return;
       const latestConfig = this.store.getConfig();
-      if (!latestConfig.gameUrl || !latestConfig.automationEnabled || latestConfig.paused) return;
+      if (!latestConfig.automationEnabled || latestConfig.paused) return;
 
-      const probe = await this.performSafeHttpProbe(latestConfig.gameUrl);
+      const probe = await this.performSafeHttpProbe(game.url);
       if (token !== this.loopToken || this.shuttingDown) return;
 
       this.lastProbe = probe;
@@ -814,13 +930,14 @@ export class AutomationEngine extends EventEmitter {
         this.log(
           'info',
           'probe',
-          `Verified ${latestConfig.platform || 'game'} endpoint: HTTP ${probe.statusCode ?? 200} in ${probe.latencyMs ?? 0}ms.`
+          `Verified "${game.name}": HTTP ${probe.statusCode ?? 200} in ${probe.latencyMs ?? 0}ms.`
         );
       } else {
         this.consecutiveErrors += 1;
         this.lastError = probe.error;
         this.lastActionLabel = 'Probe failed';
         this.state = 'reconnecting';
+        this.store.updateGameRuntimeStats(game.id, { lastError: probe.error }, true);
         if (this.currentSessionId) {
           this.store.updateSession(this.currentSessionId, {
             checksCompleted: this.sessionChecksCompleted,
@@ -832,7 +949,7 @@ export class AutomationEngine extends EventEmitter {
         this.log(
           'warn',
           'probe',
-          `Endpoint unreachable (attempt ${this.consecutiveErrors}): ${probe.error ?? 'unknown error'}`
+          `"${game.name}" unreachable (attempt ${this.consecutiveErrors}): ${probe.error ?? 'unknown error'}`
         );
       }
 
@@ -851,13 +968,18 @@ export class AutomationEngine extends EventEmitter {
     await executeCycle();
   }
 
-  private async startPlaywrightSession(config: GameConfig, token: number): Promise<void> {
-    if (!config.gameUrl) return;
+  private async startPlaywrightSession(
+    config: GameConfig,
+    game: GameEntry,
+    token: number
+  ): Promise<void> {
     this.state = 'starting';
     this.emitStatus();
 
+    const adapter = getAdapterById(game.adapter) ?? resolveAdapterForUrl(game.url);
+
     try {
-      const safe = await this.isUrlAllowed(config.gameUrl);
+      const safe = await this.isUrlAllowed(game.url);
       if (!safe) {
         throw new Error('Blocked navigation: target URL resolved to a restricted address.');
       }
@@ -876,14 +998,13 @@ export class AutomationEngine extends EventEmitter {
         args.push('--mute-audio');
       }
 
-      this.log('info', 'browser', `Launching headless Chromium for ${config.gameUrl}`);
+      this.log('info', 'browser', `Launching Chromium (${adapter.label} adapter) for "${game.name}"`);
       const launchedBrowser = await chromium.launch({
         headless: true,
         executablePath: this.browserDiagnostics.executablePath ?? undefined,
         args,
       });
 
-      // If stopped/cancelled while launching, close immediately so no orphan browser stays alive
       if (token !== this.loopToken || this.shuttingDown) {
         await launchedBrowser.close().catch(() => undefined);
         return;
@@ -900,7 +1021,7 @@ export class AutomationEngine extends EventEmitter {
 
       this.browser.on('disconnected', () => {
         if (token === this.loopToken && !this.shuttingDown) {
-          this.handleRuntimeFailure(token, 'Chromium process disconnected unexpectedly.');
+          this.handleRuntimeFailure(token, 'Chromium process disconnected unexpectedly.', game.id);
         }
       });
 
@@ -934,12 +1055,12 @@ export class AutomationEngine extends EventEmitter {
       this.page = await this.context.newPage();
       this.page.on('crash', () => {
         if (token === this.loopToken && !this.shuttingDown) {
-          this.handleRuntimeFailure(token, 'Browser tab crashed.');
+          this.handleRuntimeFailure(token, 'Browser tab crashed.', game.id);
         }
       });
 
       const navStart = Date.now();
-      const response = await this.page.goto(config.gameUrl, {
+      const response = await this.page.goto(game.url, {
         waitUntil: 'domcontentloaded',
         timeout: 45_000,
       });
@@ -949,7 +1070,25 @@ export class AutomationEngine extends EventEmitter {
       const status = response?.status() ?? null;
       const pageTitle = await this.page.title().catch(() => null);
       this.frameCount = this.page.frames().length;
-      this.canvasDetected = await this.detectCanvasAcrossFrames(this.page);
+
+      // Wait briefly for game JS / frames to render before checking compatibility
+      await new Promise((resolve) => setTimeout(resolve, this.isAcceleratedTestMode() ? 400 : 2500));
+      if (token !== this.loopToken || this.shuttingDown) return;
+
+      if (config.settings.autoClickStart) {
+        const clicked = await this.tryClickStartButtons(this.page, adapter.startPatterns);
+        if (clicked) {
+          this.startButtonClicked = true;
+          await new Promise((resolve) =>
+            setTimeout(resolve, this.isAcceleratedTestMode() ? 250 : 900)
+          );
+        }
+      }
+
+      if (token !== this.loopToken || this.shuttingDown) return;
+
+      const compat = await adapter.inspectCompatibility(this.page);
+      this.canvasDetected = compat.hasCanvas;
 
       this.lastProbe = {
         checkedAt: new Date().toISOString(),
@@ -959,38 +1098,77 @@ export class AutomationEngine extends EventEmitter {
         contentType: response?.headers()['content-type'] ?? null,
         finalUrl: this.page.url(),
         detectedTitle: pageTitle || null,
-        hasCanvasOrIframe: this.canvasDetected || this.frameCount > 1,
-        error: null,
+        hasCanvasOrIframe: compat.hasCanvas || compat.hasIframe,
+        error: compat.compatible ? null : compat.reason,
       };
 
       this.store.incrementChecks(1);
       this.sessionChecksCompleted += 1;
+
+      await this.captureScreenshot();
+
+      // Honest compatibility enforcement: never report fake gameplay for unsupported pages or CAPTCHA walls
+      if (!compat.compatible) {
+        const issue = compat.reason || 'Game page is not compatible with automated HTML5 input.';
+        this.compatibilityIssue = issue;
+        this.lastError = issue;
+        this.state = 'error';
+        this.store.updateGameRuntimeStats(
+          game.id,
+          {
+            status: 'incompatible',
+            lastError: issue,
+            gameplayVerified: false,
+            startButtonClicked: this.startButtonClicked,
+          },
+          true
+        );
+        this.log('error', 'browser', `"${game.name}" compatibility check failed: ${issue}`);
+
+        if (this.currentSessionId) {
+          this.store.updateSession(this.currentSessionId, {
+            lastHttpStatus: status,
+            lastLatencyMs: latencyMs,
+            checksCompleted: this.sessionChecksCompleted,
+            note: issue,
+          });
+        }
+
+        // If another enabled game exists, cleanly close and rotate on short cooldown rather than stalling forever
+        if (this.store.getEnabledGames().length > 1) {
+          this.emitStatus();
+          const switchDelay = this.isAcceleratedTestMode() ? 900 : 15_000;
+          this.retryTimer = setTimeout(() => {
+            if (token === this.loopToken && !this.shuttingDown) {
+              void this.start();
+            }
+          }, switchDelay);
+        } else {
+          await this.teardownSession('failed', issue);
+          this.emitStatus();
+        }
+        return;
+      }
+
       this.consecutiveErrors = 0;
+      this.compatibilityIssue = null;
       this.state = 'running';
 
       this.log(
         'info',
         'browser',
-        `Loaded ${pageTitle || config.gameUrl} (${latencyMs}ms, PID=${this.browserPid ?? 'n/a'}, ${this.frameCount} frame(s), canvas=${this.canvasDetected ? 'yes' : 'no'}).`
+        `Loaded "${game.name}" (${pageTitle || game.url}, ${latencyMs}ms, ${this.frameCount} frame(s), canvas=${this.canvasDetected ? 'yes' : 'no'}, startClicked=${this.startButtonClicked ? 'yes' : 'no'}).`
       );
 
-      // Give HTML5 game assets time to render controls
-      await new Promise((resolve) => setTimeout(resolve, this.isAcceleratedTestMode() ? 450 : 2500));
-      if (token !== this.loopToken || this.shuttingDown) return;
-
-      if (config.settings.autoClickStart) {
-        const clicked = await this.tryClickStartButtons(this.page);
-        if (clicked) {
-          this.startButtonClicked = true;
-          await new Promise((resolve) => setTimeout(resolve, this.isAcceleratedTestMode() ? 250 : 800));
-        }
-      }
-
-      if (!this.canvasDetected) {
-        this.canvasDetected = await this.detectCanvasAcrossFrames(this.page);
-      }
-
-      await this.captureScreenshot();
+      this.store.updateGameRuntimeStats(
+        game.id,
+        {
+          status: 'playing',
+          lastError: null,
+          startButtonClicked: this.startButtonClicked,
+        },
+        true
+      );
 
       if (this.currentSessionId) {
         this.store.updateSession(this.currentSessionId, {
@@ -1003,71 +1181,31 @@ export class AutomationEngine extends EventEmitter {
       }
 
       this.emitStatus();
-      this.scheduleNextAction(token);
+      this.scheduleNextAction(token, game);
       this.scheduleNextScreenshot(token);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to start headless browser session.';
-      this.handleRuntimeFailure(token, msg);
+      this.handleRuntimeFailure(token, msg, game.id);
     }
-  }
-
-  private async detectCanvasAcrossFrames(page: Page): Promise<boolean> {
-    for (const frame of page.frames()) {
-      try {
-        const count = await frame.locator('canvas').count();
-        if (count > 0) return true;
-      } catch {
-        // Cross-origin or detached frame
-      }
-    }
-    return false;
-  }
-
-  private async findPrimaryCanvasBox(
-    page: Page
-  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
-    let best: { x: number; y: number; width: number; height: number } | null = null;
-    let bestArea = 0;
-
-    for (const frame of page.frames()) {
-      try {
-        const canvases = frame.locator('canvas');
-        const count = Math.min(await canvases.count(), 10);
-        for (let i = 0; i < count; i += 1) {
-          const canvas = canvases.nth(i);
-          if (!(await canvas.isVisible().catch(() => false))) continue;
-          const box = await canvas.boundingBox();
-          if (!box || box.width < 120 || box.height < 90) continue;
-          const area = box.width * box.height;
-          if (area > bestArea) {
-            bestArea = area;
-            best = box;
-          }
-        }
-      } catch {
-        // Skip detached/restricted frame
-      }
-    }
-    return best;
   }
 
   private async focusGameCanvas(page: Page): Promise<void> {
-    const box = await this.findPrimaryCanvasBox(page);
+    const box = await findLargestVisibleCanvas(page);
     if (box) {
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     }
   }
 
-  private async tryClickStartButtons(page: Page): Promise<boolean> {
+  private async tryClickStartButtons(page: Page, patterns: RegExp[]): Promise<boolean> {
     for (const frame of page.frames()) {
-      if (await this.tryClickStartInFrame(frame)) {
+      if (await this.tryClickStartInFrame(frame, patterns)) {
         return true;
       }
     }
     return false;
   }
 
-  private async tryClickStartInFrame(frame: Frame): Promise<boolean> {
+  private async tryClickStartInFrame(frame: Frame, patterns: RegExp[]): Promise<boolean> {
     try {
       const candidates = frame.locator('button, [role="button"], a');
       const count = Math.min(await candidates.count(), 40);
@@ -1076,7 +1214,7 @@ export class AutomationEngine extends EventEmitter {
         const visible = await el.isVisible().catch(() => false);
         if (!visible) continue;
         const text = (await el.innerText().catch(() => '')).trim();
-        if (text && START_BUTTON_PATTERNS.some((re) => re.test(text))) {
+        if (text && patterns.some((re) => re.test(text))) {
           await el.click({ timeout: 3000 }).catch(() => undefined);
           this.log('info', 'browser', `Auto-clicked start control "${text}".`);
           return true;
@@ -1088,7 +1226,7 @@ export class AutomationEngine extends EventEmitter {
     return false;
   }
 
-  private scheduleNextAction(token: number): void {
+  private scheduleNextAction(token: number, game: GameEntry): void {
     const config = this.store.getConfig();
     const baseMs = this.getEffectiveActionIntervalMs(config);
     const delayMs = this.isAcceleratedTestMode()
@@ -1097,28 +1235,29 @@ export class AutomationEngine extends EventEmitter {
 
     this.actionTimer = setTimeout(async () => {
       if (token !== this.loopToken || this.shuttingDown || !this.page) return;
-      await this.performOneInputStep(this.store.getConfig());
+      const latestGame = this.store.getGameById(game.id) ?? game;
+      await this.performOneInputStep(this.store.getConfig(), latestGame);
       if (token === this.loopToken && !this.shuttingDown && this.state === 'running') {
-        this.scheduleNextAction(token);
+        this.scheduleNextAction(token, latestGame);
       }
     }, delayMs);
   }
 
-  private async performOneInputStep(config: GameConfig): Promise<void> {
+  private async performOneInputStep(config: GameConfig, game: GameEntry): Promise<void> {
     if (!this.page) return;
     try {
       this.frameCount = this.page.frames().length;
-      if (!this.canvasDetected) {
-        this.canvasDetected = await this.detectCanvasAcrossFrames(this.page);
+      const canvasBox = await findLargestVisibleCanvas(this.page);
+      if (canvasBox) {
+        this.canvasDetected = true;
       }
 
-      // On first input step, focus canvas so keyboard events hit the game directly
-      if (this.sessionActionsSent === 0 && this.canvasDetected) {
+      if (this.sessionActionsSent === 0 && canvasBox) {
         await this.focusGameCanvas(this.page);
       }
 
-      const action = pickActionForStrategy(config.settings.strategy);
-      const canvasBox = await this.findPrimaryCanvasBox(this.page);
+      const effectiveStrategy = game.strategyOverride ?? config.settings.strategy;
+      const action = pickActionForStrategy(effectiveStrategy);
       const targetBox = canvasBox ?? {
         x: Math.round(config.settings.viewportWidth * 0.2),
         y: Math.round(config.settings.viewportHeight * 0.2),
@@ -1143,8 +1282,14 @@ export class AutomationEngine extends EventEmitter {
         const horizontal = Math.random() < 0.65;
         const dx = horizontal ? randomBetween(-targetBox.width * 0.22, targetBox.width * 0.28) : 0;
         const dy = horizontal ? 0 : randomBetween(-targetBox.height * 0.22, targetBox.height * 0.22);
-        const endX = Math.max(targetBox.x + 12, Math.min(targetBox.x + targetBox.width - 12, Math.round(start.x + dx)));
-        const endY = Math.max(targetBox.y + 12, Math.min(targetBox.y + targetBox.height - 12, Math.round(start.y + dy)));
+        const endX = Math.max(
+          targetBox.x + 12,
+          Math.min(targetBox.x + targetBox.width - 12, Math.round(start.x + dx))
+        );
+        const endY = Math.max(
+          targetBox.y + 12,
+          Math.min(targetBox.y + targetBox.height - 12, Math.round(start.y + dy))
+        );
         await this.page.mouse.move(start.x, start.y);
         await this.page.mouse.down();
         await this.page.mouse.move(endX, endY, { steps: 10 });
@@ -1161,6 +1306,17 @@ export class AutomationEngine extends EventEmitter {
 
       if (this.isAcceleratedTestMode()) {
         await this.captureScreenshot();
+      }
+
+      const persistedGame = this.store.getGameById(game.id);
+      if (persistedGame) {
+        this.store.updateGameRuntimeStats(game.id, {
+          totalActionsSent: persistedGame.totalActionsSent + 1,
+          canvasChanges: Math.max(persistedGame.canvasChanges, this.canvasChangedCount),
+          gameplayVerified:
+            persistedGame.gameplayVerified || (this.canvasDetected && this.canvasChangedCount > 0),
+          startButtonClicked: persistedGame.startButtonClicked || this.startButtonClicked,
+        });
       }
 
       if (this.currentSessionId) {
@@ -1180,7 +1336,7 @@ export class AutomationEngine extends EventEmitter {
   private scheduleNextScreenshot(token: number): void {
     const config = this.store.getConfig();
     const intervalMs = this.isAcceleratedTestMode()
-      ? Math.max(1000, this.getEffectiveActionIntervalMs(config) * 2)
+      ? Math.max(800, this.getEffectiveActionIntervalMs(config) * 2)
       : Math.max(5, config.settings.screenshotIntervalSeconds) * 1000;
 
     this.screenshotTimer = setTimeout(async () => {
@@ -1199,6 +1355,15 @@ export class AutomationEngine extends EventEmitter {
       const hash = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 16);
       if (this.lastCanvasHash && this.lastCanvasHash !== hash) {
         this.canvasChangedCount += 1;
+        if (this.activeGameId) {
+          const g = this.store.getGameById(this.activeGameId);
+          if (g) {
+            this.store.updateGameRuntimeStats(this.activeGameId, {
+              canvasChanges: g.canvasChanges + 1,
+              gameplayVerified: this.canvasDetected || g.gameplayVerified,
+            });
+          }
+        }
       }
       this.lastCanvasHash = hash;
       this.lastScreenshot = buffer;
@@ -1210,15 +1375,18 @@ export class AutomationEngine extends EventEmitter {
       }
       this.emitStatus();
     } catch {
-      // Ignore transient capture failure during page transitions
+      // Ignore transient capture failure during transitions
     }
   }
 
-  private handleRuntimeFailure(token: number, message: string): void {
+  private handleRuntimeFailure(token: number, message: string, gameId: string | null): void {
     if (token !== this.loopToken || this.shuttingDown) return;
     this.consecutiveErrors += 1;
     this.lastError = message;
     this.state = 'error';
+    if (gameId) {
+      this.store.updateGameRuntimeStats(gameId, { status: 'error', lastError: message }, true);
+    }
     this.log('error', 'browser', message);
 
     const config = this.store.getConfig();
@@ -1240,7 +1408,7 @@ export class AutomationEngine extends EventEmitter {
         this.log(
           'error',
           'scheduler',
-          `Reached max consecutive retry limit (${maxTotal}). Halting automatic retries to protect server CPU/RAM. Click Restart Session to retry.`
+          `Reached max consecutive retry limit (${maxTotal}). Halting automatic retries to protect server resources. Click Restart Session to retry.`
         );
         this.emitStatus();
         return;
@@ -1265,6 +1433,7 @@ export class AutomationEngine extends EventEmitter {
       this.retryTimer = setTimeout(() => {
         if (token === this.loopToken && !this.shuttingDown) {
           this.store.incrementRestarts(1);
+          // Retry same game if single enabled, or advance cleanly on next error cycle
           void this.start();
         }
       }, backoffSec * 1000);
@@ -1394,12 +1563,17 @@ export class AutomationEngine extends EventEmitter {
 
   private async teardownSession(
     finalStatus: SessionRecord['status'],
-    note: string
+    note: string,
+    markCompletedCycle = false
   ): Promise<void> {
+    const durationMs = this.sessionStartedMs ? Math.max(0, Date.now() - this.sessionStartedMs) : 0;
+    const endedGameId = this.activeGameId;
+
     if (this.currentSessionId) {
       this.store.updateSession(this.currentSessionId, {
         status: finalStatus,
         endedAt: new Date().toISOString(),
+        durationMs,
         actionsSent: this.sessionActionsSent,
         checksCompleted: this.sessionChecksCompleted,
         canvasChanges: this.canvasChangedCount,
@@ -1408,6 +1582,36 @@ export class AutomationEngine extends EventEmitter {
       });
       this.currentSessionId = null;
     }
+
+    if (endedGameId && durationMs > 0) {
+      const g = this.store.getGameById(endedGameId);
+      if (g) {
+        const nextStatus = !g.enabled
+          ? 'disabled'
+          : finalStatus === 'failed'
+            ? g.status === 'incompatible'
+              ? 'incompatible'
+              : 'error'
+            : markCompletedCycle
+              ? 'cooldown'
+              : 'idle';
+        this.store.updateGameRuntimeStats(
+          endedGameId,
+          {
+            status: nextStatus,
+            completedSessions: g.completedSessions + (markCompletedCycle ? 1 : 0),
+            totalPlayMs: g.totalPlayMs + durationMs,
+            canvasChanges: Math.max(g.canvasChanges, this.canvasChangedCount),
+            gameplayVerified:
+              g.gameplayVerified || (this.canvasDetected && this.canvasChangedCount > 0),
+            startButtonClicked: g.startButtonClicked || this.startButtonClicked,
+          },
+          true
+        );
+      }
+    }
+
+    this.sessionStartedMs = null;
 
     const pageToClose = this.page;
     const contextToClose = this.context;
@@ -1428,7 +1632,6 @@ export class AutomationEngine extends EventEmitter {
       new Promise<void>((resolve) => setTimeout(resolve, 4000)),
     ]);
 
-    // Ensure no orphan Chromium process survives a hung shutdown
     if (pidToReap && isPidAlive(pidToReap)) {
       try {
         process.kill(pidToReap, 'SIGKILL');
@@ -1448,6 +1651,7 @@ export class AutomationEngine extends EventEmitter {
       this.scheduleWatchTimer = null;
     }
     await this.teardownSession('completed', 'Server shutting down gracefully (config preserved)');
+    await this.store.flushConfigNow();
     await this.store.flushHistoryNow();
   }
 }

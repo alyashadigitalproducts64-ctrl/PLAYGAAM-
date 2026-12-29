@@ -190,7 +190,8 @@ export function LogsView({ logs, sessions, busy, onRefresh, onClearLogs }: LogsV
                 <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50">
                   <th className="py-2.5 px-5 whitespace-nowrap">Started</th>
                   <th className="py-2.5 px-3 whitespace-nowrap">Cycle</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">Platform</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Game</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Adapter</th>
                   <th className="py-2.5 px-3 whitespace-nowrap">Mode</th>
                   <th className="py-2.5 px-3 whitespace-nowrap">Status</th>
                   <th className="py-2.5 px-3 text-right whitespace-nowrap">Actions</th>
@@ -207,8 +208,11 @@ export function LogsView({ logs, sessions, busy, onRefresh, onClearLogs }: LogsV
                     <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
                       #{session.cycleNumber || 1}
                     </td>
-                    <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap">
-                      {session.platform || 'Web Game'}
+                    <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap max-w-[180px] truncate" title={session.gameUrl}>
+                      {session.gameName || session.platform || 'Web Game'}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
+                      {session.adapter || session.platform || 'generic-web'}
                     </td>
                     <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
                       {session.mode === 'playwright' ? 'Chromium' : 'Monitor'}

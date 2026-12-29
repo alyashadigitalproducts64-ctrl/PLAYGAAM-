@@ -1,6 +1,9 @@
 import type {
   AutomationSettings,
+  AutomationStrategy,
   DeploymentFileInfo,
+  GameEntry,
+  GameStatus,
   LogEntry,
   LogLevel,
   ProbeSnapshot,
@@ -60,6 +63,62 @@ export function fetchStatus(): Promise<StatusPayload> {
   return apiRequest<StatusPayload>('/api/status');
 }
 
+export function addGameApi(input: {
+  url: string;
+  name?: string;
+  enabled?: boolean;
+  strategyOverride?: AutomationStrategy | null;
+  autoStart?: boolean;
+}): Promise<StatusPayload & { game: GameEntry }> {
+  return apiRequest<StatusPayload & { game: GameEntry }>('/api/games', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateGameApi(
+  id: string,
+  patch: {
+    url?: string;
+    name?: string;
+    enabled?: boolean;
+    strategyOverride?: AutomationStrategy | null;
+  }
+): Promise<StatusPayload & { game: GameEntry }> {
+  return apiRequest<StatusPayload & { game: GameEntry }>(`/api/games/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function toggleGameApi(
+  id: string,
+  enabled: boolean
+): Promise<StatusPayload & { game: GameEntry }> {
+  return apiRequest<StatusPayload & { game: GameEntry }>(
+    `/api/games/${encodeURIComponent(id)}/toggle`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }
+  );
+}
+
+export function deleteGameApi(id: string): Promise<StatusPayload & { removed: GameEntry }> {
+  return apiRequest<StatusPayload & { removed: GameEntry }>(
+    `/api/games/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export function playGameApi(id: string): Promise<StatusPayload> {
+  return apiRequest<StatusPayload>(`/api/games/${encodeURIComponent(id)}/play`, {
+    method: 'POST',
+  });
+}
+
 export function saveGameUrlApi(
   url: string,
   label?: string,
@@ -84,15 +143,6 @@ export function setAutomationEnabledApi(enabled: boolean): Promise<StatusPayload
   });
 }
 
-export function updateSettingsApi(
-  settings: Partial<AutomationSettings>
-): Promise<StatusPayload> {
-  return apiRequest<StatusPayload>('/api/config/settings', {
-    method: 'PUT',
-    body: JSON.stringify(settings),
-  });
-}
-
 export function pauseAutomationApi(): Promise<StatusPayload> {
   return apiRequest<StatusPayload>('/api/automation/pause', {
     method: 'POST',
@@ -114,6 +164,15 @@ export function restartAutomationApi(): Promise<StatusPayload> {
 export function runProbeApi(): Promise<StatusPayload & { probe: ProbeSnapshot | null }> {
   return apiRequest<StatusPayload & { probe: ProbeSnapshot | null }>('/api/automation/probe', {
     method: 'POST',
+  });
+}
+
+export function updateSettingsApi(
+  settings: Partial<AutomationSettings>
+): Promise<StatusPayload> {
+  return apiRequest<StatusPayload>('/api/config/settings', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
   });
 }
 
@@ -171,7 +230,32 @@ export function formatRuntimeState(state: RuntimeState): {
       return { label: 'Stopped', toneClass: 'text-slate-600' };
     case 'idle':
     default:
-      return { label: 'Awaiting URL', toneClass: 'text-slate-500' };
+      return { label: 'Awaiting Game', toneClass: 'text-slate-500' };
+  }
+}
+
+export function formatGameStatus(status: GameStatus): {
+  label: string;
+  toneClass: string;
+} {
+  switch (status) {
+    case 'playing':
+      return { label: 'Playing', toneClass: 'text-emerald-700 font-medium' };
+    case 'cooldown':
+      return { label: 'Cooldown', toneClass: 'text-blue-700 font-medium' };
+    case 'queued':
+      return { label: 'Queued', toneClass: 'text-slate-700' };
+    case 'paused':
+      return { label: 'Paused', toneClass: 'text-amber-700 font-medium' };
+    case 'incompatible':
+      return { label: 'Incompatible', toneClass: 'text-red-700 font-medium' };
+    case 'error':
+      return { label: 'Error', toneClass: 'text-red-700 font-medium' };
+    case 'disabled':
+      return { label: 'Disabled', toneClass: 'text-slate-400' };
+    case 'idle':
+    default:
+      return { label: 'Idle', toneClass: 'text-slate-600' };
   }
 }
 
@@ -183,7 +267,9 @@ export function formatCountdownUntil(iso: string | null | undefined, nowMs: numb
   const hours = Math.floor(diffSec / 3600);
   const minutes = Math.floor((diffSec % 3600) / 60);
   const seconds = diffSec % 60;
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  }
   return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
@@ -213,6 +299,16 @@ export function formatDurationSince(iso: string | null | undefined, nowMs: numbe
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m ${seconds}s`;
   return `${seconds}s`;
+}
+
+export function formatPlayDuration(ms: number): string {
+  if (!ms || ms < 1000) return '0m';
+  const totalMinutes = Math.floor(ms / 60_000);
+  if (totalMinutes < 1) return `${Math.max(1, Math.round(ms / 1000))}s`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
 }
 
 export function formatBytes(bytes: number): string {

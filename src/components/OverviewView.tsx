@@ -1,28 +1,38 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import {
-  Check,
-  Copy,
-  ExternalLink,
-  HardDrive,
-  RefreshCw,
-  Trash2,
-} from 'lucide-react';
-import type { StatusPayload } from '../../shared/types.ts';
+import { useEffect, useState } from 'react';
+import { Check, Copy, HardDrive, RefreshCw } from 'lucide-react';
+import type { AutomationStrategy, StatusPayload } from '../../shared/types.ts';
 import {
   formatBytes,
   formatCountdownUntil,
   formatDurationSince,
   formatRuntimeState,
   formatTimestamp,
-  isSafeHttpHref,
 } from '../lib/api.ts';
+import { GamesPanel } from './GamesPanel.tsx';
 
 interface OverviewViewProps {
   status: StatusPayload;
   busy: boolean;
   errorMessage: string | null;
-  onSaveUrl: (url: string, label: string, autoEnable: boolean) => Promise<boolean>;
-  onRemoveUrl: () => Promise<void>;
+  onAddGame: (input: {
+    url: string;
+    name?: string;
+    enabled: boolean;
+    strategyOverride: AutomationStrategy | null;
+    autoStart: boolean;
+  }) => Promise<boolean>;
+  onUpdateGame: (
+    id: string,
+    patch: {
+      url?: string;
+      name?: string;
+      enabled?: boolean;
+      strategyOverride?: AutomationStrategy | null;
+    }
+  ) => Promise<boolean>;
+  onToggleGame: (id: string, enabled: boolean) => Promise<void>;
+  onDeleteGame: (id: string) => Promise<void>;
+  onPlayGame: (id: string) => Promise<void>;
   onToggleAutomation: (enabled: boolean) => Promise<void>;
   onPause: () => Promise<void>;
   onResume: () => Promise<void>;
@@ -35,8 +45,11 @@ export function OverviewView({
   status,
   busy,
   errorMessage,
-  onSaveUrl,
-  onRemoveUrl,
+  onAddGame,
+  onUpdateGame,
+  onToggleGame,
+  onDeleteGame,
+  onPlayGame,
   onToggleAutomation,
   onPause,
   onResume,
@@ -45,13 +58,6 @@ export function OverviewView({
   onNavigateDeployment,
 }: OverviewViewProps) {
   const { config, runtime, storage } = status;
-  const [urlInput, setUrlInput] = useState(config.gameUrl ?? '');
-  const [labelInput, setLabelInput] = useState(config.gameLabel ?? '');
-  const [autoEnableOnSave, setAutoEnableOnSave] = useState(
-    config.gameUrl ? config.automationEnabled : true
-  );
-  const [isEditing, setIsEditing] = useState(!config.gameUrl);
-  const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [screenshotNonce, setScreenshotNonce] = useState(() => Date.now());
@@ -67,29 +73,8 @@ export function OverviewView({
     }
   }, [runtime.lastScreenshotAt]);
 
-  useEffect(() => {
-    if (!config.gameUrl) {
-      setIsEditing(true);
-      setUrlInput('');
-      setLabelInput('');
-      setConfirmingRemove(false);
-    } else if (!isEditing) {
-      setUrlInput(config.gameUrl);
-      setLabelInput(config.gameLabel);
-    }
-  }, [config.gameUrl, config.gameLabel, isEditing]);
-
   const stateMeta = formatRuntimeState(runtime.state);
-  const safeHref = isSafeHttpHref(config.gameUrl) ? config.gameUrl! : null;
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    const ok = await onSaveUrl(urlInput.trim(), labelInput.trim(), autoEnableOnSave);
-    if (ok) {
-      setIsEditing(false);
-      setConfirmingRemove(false);
-    }
-  }
+  const hasEnabled = runtime.enabledGames > 0;
 
   async function handleCopyInstallHint() {
     try {
@@ -97,13 +82,13 @@ export function OverviewView({
       setCopiedCmd(true);
       setTimeout(() => setCopiedCmd(false), 2000);
     } catch {
-      // Clipboard blocked in non-HTTPS contexts
+      // Clipboard blocked
     }
   }
 
   return (
     <div className="space-y-6">
-      {/* Top 4-column summary metrics */}
+      {/* Global 4-column summary metrics */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
         <div className="px-5 py-4">
           <div className="text-xs font-medium text-slate-500">Runtime State</div>
@@ -112,10 +97,20 @@ export function OverviewView({
           </div>
           <div className="mt-1 text-xs text-slate-500 tabular-nums">
             {config.settings.cycleEnabled
-              ? `Cycle #${runtime.cycleNumber || 1} · ${config.settings.playDurationMinutes}m play / ${config.settings.idleDurationMinutes}m idle`
+              ? `Cycle #${runtime.cycleNumber || 0} · ${config.settings.playDurationMinutes}m play / ${config.settings.idleDurationMinutes}m idle`
               : runtime.engineMode === 'playwright'
                 ? 'Headless Chromium'
                 : 'Reachability monitor'}
+          </div>
+        </div>
+
+        <div className="px-5 py-4">
+          <div className="text-xs font-medium text-slate-500">Saved Games &amp; History</div>
+          <div className="mt-1.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
+            {runtime.enabledGames} / {runtime.totalGames} enabled
+          </div>
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {runtime.totalCompletedSessions} completed · {runtime.totalGameplayHours.toFixed(2)}h played
           </div>
         </div>
 
@@ -125,15 +120,15 @@ export function OverviewView({
               ? 'Play Time Remaining'
               : runtime.cyclePhase === 'idle'
                 ? 'Idle Time Remaining'
-                : 'Gameplay Inputs Sent'}
+                : 'Active / Next Game'}
           </div>
-          <div className="mt-1.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
+          <div className="mt-1.5 text-lg font-semibold font-mono tabular-nums text-slate-900 truncate">
             {runtime.phaseEndsAt
               ? formatCountdownUntil(runtime.phaseEndsAt, nowMs)
-              : runtime.totalActionsSent.toLocaleString()}
+              : runtime.activeGameName || runtime.nextGameName || '—'}
           </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums">
-            {runtime.totalActionsSent.toLocaleString()} total actions · {runtime.canvasChangedCount} frame changes
+          <div className="mt-1 text-xs text-slate-500 truncate">
+            {runtime.nextGameName ? `Next: ${runtime.nextGameName}` : 'No game queued'}
           </div>
         </div>
 
@@ -144,279 +139,126 @@ export function OverviewView({
           </div>
           <div className="mt-1 text-xs text-slate-500 tabular-nums">
             {runtime.browserPid
-              ? `Chromium PID ${runtime.browserPid}`
+              ? `PID ${runtime.browserPid}`
               : runtime.browserConnected
-                ? 'Chromium process active'
+                ? 'Chromium active'
                 : 'Browser closed (0 MB)'}
-          </div>
-        </div>
-
-        <div className="px-5 py-4">
-          <div className="text-xs font-medium text-slate-500">Server Uptime</div>
-          <div className="mt-1.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
+            <span className="mx-1.5" aria-hidden="true">·</span>
             {formatDurationSince(runtime.serverStartedAt, nowMs)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums">
-            {runtime.totalRestarts} restart{runtime.totalRestarts === 1 ? '' : 's'} · {runtime.consecutiveErrors}/{runtime.maxConsecutiveRetries} retries
           </div>
         </div>
       </div>
 
-      {/* Primary Two-Column Workspace */}
+      {/* Two-Column Operational Panel */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-        {/* Left: Game URL Management */}
+        {/* Left: Active Scheduler Controls & Persistence */}
         <section className="xl:col-span-7 bg-white border border-slate-200 rounded-lg p-6 flex flex-col justify-between">
           <div>
-            <div className="flex items-start justify-between gap-4 pb-5 border-b border-slate-200">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">Game URL Management</h2>
-                <p className="mt-1 text-sm text-slate-600">
-                  Saved permanently to <span className="font-mono text-xs text-slate-800">config.json</span> and loaded automatically after every server restart.
-                </p>
-              </div>
-              {config.gameUrl && !isEditing && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUrlInput(config.gameUrl ?? '');
-                    setLabelInput(config.gameLabel ?? '');
-                    setAutoEnableOnSave(config.automationEnabled);
-                    setIsEditing(true);
-                    setConfirmingRemove(false);
-                  }}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Update Game URL
-                </button>
-              )}
+            <div className="pb-5 border-b border-slate-200">
+              <h2 className="text-base font-semibold text-slate-900">
+                24/7 Multi-Game Scheduler
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Automatically rotates through enabled games one at a time, plays for {config.settings.playDurationMinutes} minutes, closes Chromium completely for {config.settings.idleDurationMinutes} minutes, and repeats continuously — even when this dashboard is closed.
+              </p>
             </div>
 
-            {errorMessage && (
-              <div
-                role="alert"
-                className="mt-4 px-4 py-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-md"
+            <dl className="mt-4 divide-y divide-slate-100 text-sm">
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-slate-500">Currently Active Game</dt>
+                <dd className="font-semibold text-slate-900 text-right truncate max-w-[320px]">
+                  {runtime.activeGameName || 'None active'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-slate-500">Next Scheduled Game</dt>
+                <dd className="text-slate-800 text-right truncate max-w-[320px]">
+                  {runtime.nextGameName || 'None queued'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-slate-500">Active Adapter</dt>
+                <dd className="font-mono text-xs text-slate-800">
+                  {runtime.activeGameAdapter || '—'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-slate-500">Gameplay Inputs Sent</dt>
+                <dd className="font-mono tabular-nums text-slate-900">
+                  {runtime.totalActionsSent.toLocaleString()} total ({runtime.sessionActionsSent.toLocaleString()} this session)
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-4">
+                <dt className="text-slate-500">Restarts / Retries</dt>
+                <dd className="font-mono tabular-nums text-slate-900">
+                  {runtime.totalRestarts} restart{runtime.totalRestarts === 1 ? '' : 's'} · {runtime.consecutiveErrors}/{runtime.maxConsecutiveRetries} retries
+                </dd>
+              </div>
+            </dl>
+
+            {runtime.compatibilityIssue && (
+              <div className="mt-4 px-4 py-3 text-xs text-red-800 bg-red-50 border border-red-200 rounded-md">
+                Compatibility issue: {runtime.compatibilityIssue}
+              </div>
+            )}
+
+            <div className="mt-5 pt-4 border-t border-slate-200 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busy || (!config.automationEnabled && !hasEnabled)}
+                onClick={() => void onToggleAutomation(!config.automationEnabled)}
+                className={`px-4 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                  config.automationEnabled
+                    ? 'bg-slate-900 text-white hover:bg-slate-800'
+                    : 'bg-blue-700 text-white hover:bg-blue-800'
+                }`}
               >
-                {errorMessage}
-              </div>
-            )}
+                {config.automationEnabled ? 'Stop' : 'Start'}
+              </button>
 
-            {/* Currently Saved Game Summary */}
-            {config.gameUrl && !isEditing ? (
-              <div className="mt-5 space-y-5">
-                <div>
-                  <div className="text-xs font-medium text-slate-500">Currently Saved Game URL</div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3 py-3 px-4 bg-slate-50 border border-slate-200 rounded-md">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 truncate">
-                        {config.gameLabel || 'Saved Game'}
-                      </div>
-                      <div className="mt-0.5 font-mono text-xs text-slate-700 truncate">
-                        {config.gameUrl}
-                      </div>
-                    </div>
-                    {safeHref && (
-                      <a
-                        href={safeHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Open
-                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
-                    )}
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                    <span>{config.platform || 'Web Game'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">Saved {formatTimestamp(config.urlSavedAt)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {config.settings.schedule.enabled
-                        ? `Scheduled ${String(config.settings.schedule.startHour).padStart(2, '0')}:00–${String(config.settings.schedule.endHour).padStart(2, '0')}:00`
-                        : '24/7 continuous schedule'}
-                    </span>
-                  </div>
-                </div>
+              {config.automationEnabled && !config.paused && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onPause()}
+                  className="px-3.5 py-2 text-sm font-medium text-amber-800 border border-amber-300 bg-amber-50 rounded-md hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  Pause
+                </button>
+              )}
 
-                {/* Controls row */}
-                <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void onToggleAutomation(!config.automationEnabled)}
-                      className={`px-4 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                        config.automationEnabled
-                          ? 'bg-slate-900 text-white hover:bg-slate-800'
-                          : 'bg-blue-700 text-white hover:bg-blue-800'
-                      }`}
-                    >
-                      {config.automationEnabled ? 'Stop' : 'Start'}
-                    </button>
+              {config.automationEnabled && config.paused && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onResume()}
+                  className="px-3.5 py-2 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  Resume
+                </button>
+              )}
 
-                    {config.automationEnabled && !config.paused && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void onPause()}
-                        className="px-3.5 py-2 text-sm font-medium text-amber-800 border border-amber-300 bg-amber-50 rounded-md hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                      >
-                        Pause
-                      </button>
-                    )}
+              <button
+                type="button"
+                disabled={busy || !hasEnabled}
+                onClick={() => void onRestart()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                Restart Session
+              </button>
 
-                    {config.automationEnabled && config.paused && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void onResume()}
-                        className="px-3.5 py-2 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                      >
-                        Resume
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void onRestart()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                    >
-                      <RefreshCw className="w-4 h-4" aria-hidden="true" />
-                      Restart Session
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void onRunProbe()}
-                      className="px-3.5 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                    >
-                      Check Now
-                    </button>
-                  </div>
-
-                  {!confirmingRemove ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setConfirmingRemove(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                      Remove Game URL
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-red-700 font-medium">Remove permanently?</span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          await onRemoveUrl();
-                          setConfirmingRemove(false);
-                        }}
-                        className="px-3 py-1.5 text-xs font-medium text-white bg-red-700 rounded-md hover:bg-red-800 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Confirm Remove
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmingRemove(false)}
-                        className="px-3 py-1.5 text-xs font-medium text-slate-600 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              /* Input Form (Save or Update) */
-              <form onSubmit={handleSubmit} className="mt-5 space-y-4">
-                <div>
-                  <label
-                    htmlFor="game-url-input"
-                    className="block text-sm font-medium text-slate-800"
-                  >
-                    Game URL
-                  </label>
-                  <input
-                    id="game-url-input"
-                    type="url"
-                    required
-                    value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
-                    placeholder="https://playgama.com/game/your-game"
-                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                  />
-                  <p className="mt-1.5 text-xs text-slate-500">
-                    Supports Playgama and compatible HTML5 web game pages using http:// or https://.
-                  </p>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="game-label-input"
-                    className="block text-sm font-medium text-slate-800"
-                  >
-                    Display Label <span className="font-normal text-slate-500">(optional)</span>
-                  </label>
-                  <input
-                    id="game-label-input"
-                    type="text"
-                    maxLength={120}
-                    value={labelInput}
-                    onChange={(e) => setLabelInput(e.target.value)}
-                    placeholder="Derived automatically from the URL if left blank"
-                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                  />
-                </div>
-
-                <label className="flex items-start gap-2.5 text-sm text-slate-700 cursor-pointer select-none pt-1">
-                  <input
-                    type="checkbox"
-                    checked={autoEnableOnSave}
-                    onChange={(e) => setAutoEnableOnSave(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
-                  />
-                  <span>
-                    Enable 24/7 automation immediately after saving
-                  </span>
-                </label>
-
-                <div className="pt-2 flex flex-wrap items-center gap-3">
-                  <button
-                    type="submit"
-                    disabled={busy || !urlInput.trim()}
-                    className="px-5 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    {busy
-                      ? 'Validating & Saving…'
-                      : config.gameUrl
-                        ? 'Update Game URL'
-                        : 'Save Game'}
-                  </button>
-                  {config.gameUrl && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setUrlInput(config.gameUrl ?? '');
-                        setLabelInput(config.gameLabel ?? '');
-                        setIsEditing(false);
-                      }}
-                      className="px-4 py-2.5 text-sm font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-              </form>
-            )}
+              <button
+                type="button"
+                disabled={busy || runtime.totalGames === 0}
+                onClick={() => void onRunProbe()}
+                className="px-3.5 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                Check Now
+              </button>
+            </div>
           </div>
 
-          {/* Storage integrity footer inside card */}
           <div className="mt-6 pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-slate-500">
             <div className="inline-flex items-center gap-1.5 min-w-0">
               <HardDrive className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
@@ -430,21 +272,19 @@ export function OverviewView({
           </div>
         </section>
 
-        {/* Right: Live Viewport / Probe Diagnostics */}
+        {/* Right: Live Browser Viewport / Probe Diagnostics */}
         <section className="xl:col-span-5 bg-white border border-slate-200 rounded-lg p-6 flex flex-col">
-          <div className="flex items-start justify-between gap-3 pb-5 border-b border-slate-200">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                {runtime.engineMode === 'playwright'
-                  ? 'Live Browser Viewport'
-                  : 'Engine & Probe Diagnostics'}
-              </h2>
-              <p className="mt-1 text-sm text-slate-600">
-                {runtime.engineMode === 'playwright'
-                  ? 'Latest screenshot captured directly from headless Chromium.'
-                  : 'Live reachability checks running until Chromium is installed on the host.'}
-              </p>
-            </div>
+          <div className="pb-5 border-b border-slate-200">
+            <h2 className="text-base font-semibold text-slate-900">
+              {runtime.engineMode === 'playwright'
+                ? 'Live Browser Viewport'
+                : 'Engine & Probe Diagnostics'}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              {runtime.engineMode === 'playwright'
+                ? 'Latest screenshot captured directly from headless Chromium.'
+                : 'Live reachability checks running until Chromium is installed on the host.'}
+            </p>
           </div>
 
           {runtime.engineMode === 'playwright' && runtime.hasScreenshot ? (
@@ -452,7 +292,7 @@ export function OverviewView({
               <div className="relative overflow-hidden rounded-md border border-slate-200 bg-slate-950 aspect-video">
                 <img
                   src={`/api/screenshot?t=${screenshotNonce}`}
-                  alt={`Live automated browser view of ${config.gameLabel || 'saved game'}`}
+                  alt={`Live automated browser view of ${runtime.activeGameName || 'active game'}`}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-contain"
                 />
@@ -476,7 +316,9 @@ export function OverviewView({
                 </div>
                 <div className="py-1.5 flex items-center justify-between gap-3">
                   <dt className="text-slate-500">Gameplay Response Verified</dt>
-                  <dd className={`font-medium ${runtime.gameplayVerified ? 'text-emerald-700' : 'text-slate-600'}`}>
+                  <dd
+                    className={`font-medium ${runtime.gameplayVerified ? 'text-emerald-700' : 'text-slate-600'}`}
+                  >
                     {runtime.gameplayVerified
                       ? `Yes (${runtime.canvasChangedCount} frame changes)`
                       : 'Awaiting visual delta'}
@@ -490,11 +332,12 @@ export function OverviewView({
             </div>
           ) : (
             <div className="mt-5 flex-1 flex flex-col justify-between gap-5">
-              {/* Structured Probe Facts */}
               <dl className="divide-y divide-slate-100 text-sm">
                 <div className="py-2.5 flex items-center justify-between gap-4">
                   <dt className="text-slate-500">Chromium Binary</dt>
-                  <dd className={`font-medium ${runtime.browser.available ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  <dd
+                    className={`font-medium ${runtime.browser.available ? 'text-emerald-700' : 'text-amber-700'}`}
+                  >
                     {runtime.browser.available
                       ? `Available (${runtime.browser.source})`
                       : 'Not installed on host'}
@@ -517,25 +360,9 @@ export function OverviewView({
                   </dd>
                 </div>
                 <div className="py-2.5 flex items-center justify-between gap-4">
-                  <dt className="text-slate-500">HTML5 Game Markers</dt>
-                  <dd className="text-slate-900">
-                    {runtime.lastProbe
-                      ? runtime.lastProbe.hasCanvasOrIframe
-                        ? 'Canvas / iframe detected'
-                        : 'Not detected yet'
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="py-2.5 flex items-center justify-between gap-4">
                   <dt className="text-slate-500">Detected Page Title</dt>
                   <dd className="text-slate-900 text-right truncate max-w-[220px]">
                     {runtime.lastProbe?.detectedTitle || '—'}
-                  </dd>
-                </div>
-                <div className="py-2.5 flex items-center justify-between gap-4">
-                  <dt className="text-slate-500">Next Scheduled Cycle</dt>
-                  <dd className="font-mono tabular-nums text-xs text-slate-700">
-                    {formatTimestamp(runtime.nextCycleAt)}
                   </dd>
                 </div>
               </dl>
@@ -586,6 +413,19 @@ export function OverviewView({
           )}
         </section>
       </div>
+
+      {/* Multi-Game Library right on Overview */}
+      <GamesPanel
+        compactHeader
+        status={status}
+        busy={busy}
+        errorMessage={errorMessage}
+        onAddGame={onAddGame}
+        onUpdateGame={onUpdateGame}
+        onToggleGame={onToggleGame}
+        onDeleteGame={onDeleteGame}
+        onPlayGame={onPlayGame}
+      />
     </div>
   );
 }

@@ -102,7 +102,7 @@ export function DeploymentView({ status, files }: DeploymentViewProps) {
             RAMYAM Cloud 24/7 Deployment Files
           </h2>
           <p className="mt-1 text-sm text-slate-600">
-            These files are already included in the repository root. Mount <span className="font-mono text-xs text-slate-800">DATA_DIR</span> on a persistent volume so your saved game URL survives every update, container rebuild, and reboot.
+            These files are already included in the repository root. Mount <span className="font-mono text-xs text-slate-800">DATA_DIR</span> on a persistent volume so your saved games and schedule survive every update, container rebuild, and reboot.
           </p>
         </div>
 

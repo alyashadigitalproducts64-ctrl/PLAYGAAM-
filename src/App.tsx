@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   Activity,
   Gamepad2,
+  Library,
   Menu,
   Server,
   SlidersHorizontal,
@@ -9,38 +10,44 @@ import {
 } from 'lucide-react';
 import type {
   AutomationSettings,
+  AutomationStrategy,
   DeploymentFileInfo,
   LogEntry,
   SessionRecord,
   StatusPayload,
 } from '../shared/types.ts';
 import {
+  addGameApi,
   ApiError,
   clearLogsApi,
+  deleteGameApi,
   fetchDeploymentFilesApi,
   fetchHistoryApi,
   fetchLogsApi,
   fetchStatus,
   getAccessToken,
   pauseAutomationApi,
-  removeGameUrlApi,
+  playGameApi,
   restartAutomationApi,
   resumeAutomationApi,
   runProbeApi,
-  saveGameUrlApi,
   setAccessToken,
   setAutomationEnabledApi,
+  toggleGameApi,
+  updateGameApi,
   updateSettingsApi,
 } from './lib/api.ts';
 import { AutomationView } from './components/AutomationView.tsx';
 import { DeploymentView } from './components/DeploymentView.tsx';
+import { GamesPanel } from './components/GamesPanel.tsx';
 import { LogsView } from './components/LogsView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 
-type NavTab = 'overview' | 'automation' | 'logs' | 'deployment';
+type NavTab = 'overview' | 'games' | 'automation' | 'logs' | 'deployment';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Gamepad2 }[] = [
   { id: 'overview', label: 'Overview', icon: Gamepad2 },
+  { id: 'games', label: 'Games', icon: Library },
   { id: 'automation', label: 'Automation', icon: SlidersHorizontal },
   { id: 'logs', label: 'Activity Logs', icon: Activity },
   { id: 'deployment', label: 'Deployment', icon: Server },
@@ -147,35 +154,95 @@ export default function App() {
     await loadAll();
   }
 
-  async function handleSaveUrl(url: string, label: string, autoEnable: boolean): Promise<boolean> {
+  async function refreshActivity(): Promise<void> {
+    const [logsData, historyData] = await Promise.all([fetchLogsApi('all'), fetchHistoryApi()]);
+    setLogs(logsData.logs);
+    setSessions(historyData.sessions);
+  }
+
+  async function handleAddGame(input: {
+    url: string;
+    name?: string;
+    enabled: boolean;
+    strategyOverride: AutomationStrategy | null;
+    autoStart: boolean;
+  }): Promise<boolean> {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const updated = await saveGameUrlApi(url, label, autoEnable);
+      const updated = await addGameApi(input);
       setStatus(updated);
-      const [logsData, historyData] = await Promise.all([fetchLogsApi('all'), fetchHistoryApi()]);
-      setLogs(logsData.logs);
-      setSessions(historyData.sessions);
+      await refreshActivity();
       return true;
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to save game URL.');
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to add game.');
       return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleRemoveUrl(): Promise<void> {
+  async function handleUpdateGame(
+    id: string,
+    patch: {
+      url?: string;
+      name?: string;
+      enabled?: boolean;
+      strategyOverride?: AutomationStrategy | null;
+    }
+  ): Promise<boolean> {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const updated = await removeGameUrlApi();
+      const updated = await updateGameApi(id, patch);
       setStatus(updated);
-      const [logsData, historyData] = await Promise.all([fetchLogsApi('all'), fetchHistoryApi()]);
-      setLogs(logsData.logs);
-      setSessions(historyData.sessions);
+      await refreshActivity();
+      return true;
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to remove game URL.');
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to update game.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleGame(id: string, enabled: boolean): Promise<void> {
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const updated = await toggleGameApi(id, enabled);
+      setStatus(updated);
+      await refreshActivity();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to toggle game.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteGame(id: string): Promise<void> {
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const updated = await deleteGameApi(id);
+      setStatus(updated);
+      await refreshActivity();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to delete game.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePlayGame(id: string): Promise<void> {
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const updated = await playGameApi(id);
+      setStatus(updated);
+      await refreshActivity();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to start game.');
     } finally {
       setBusy(false);
     }
@@ -392,6 +459,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setActiveTab(item.id);
+                  setErrorMessage(null);
                   setMobileMenuOpen(false);
                 }}
                 className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
@@ -433,7 +501,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {status?.config.gameUrl && (
+            {status && status.runtime.enabledGames > 0 && (
               <button
                 type="button"
                 disabled={busy}
@@ -444,7 +512,7 @@ export default function App() {
                     : 'bg-blue-700 text-white hover:bg-blue-800'
                 }`}
               >
-                {status.config.automationEnabled ? 'Disable Automation' : 'Enable Automation'}
+                {status.config.automationEnabled ? 'Stop Automation' : 'Start Automation'}
               </button>
             )}
           </div>
@@ -476,14 +544,28 @@ export default function App() {
               status={status}
               busy={busy}
               errorMessage={errorMessage}
-              onSaveUrl={handleSaveUrl}
-              onRemoveUrl={handleRemoveUrl}
+              onAddGame={handleAddGame}
+              onUpdateGame={handleUpdateGame}
+              onToggleGame={handleToggleGame}
+              onDeleteGame={handleDeleteGame}
+              onPlayGame={handlePlayGame}
               onToggleAutomation={handleToggleAutomation}
               onPause={handlePause}
               onResume={handleResume}
               onRestart={handleRestart}
               onRunProbe={handleRunProbe}
               onNavigateDeployment={() => setActiveTab('deployment')}
+            />
+          ) : activeTab === 'games' ? (
+            <GamesPanel
+              status={status}
+              busy={busy}
+              errorMessage={errorMessage}
+              onAddGame={handleAddGame}
+              onUpdateGame={handleUpdateGame}
+              onToggleGame={handleToggleGame}
+              onDeleteGame={handleDeleteGame}
+              onPlayGame={handlePlayGame}
             />
           ) : activeTab === 'automation' ? (
             <AutomationView

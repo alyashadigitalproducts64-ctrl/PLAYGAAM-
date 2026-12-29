@@ -1,8 +1,13 @@
 {
-  "name": "react-example",
+  "name": "ramyam-playloop",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Self-hosted 24/7 automated multi-game web gaming platform with persistent local JSON storage and Playwright Chromium automation.",
   "type": "module",
+  "main": "server.ts",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
